@@ -1,4 +1,11 @@
-import { Dialog, DialogClose, DialogContent, DialogTitle } from "@rakazo/ui-web";
+import {
+  CopyTextFallback,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+  useCopyText,
+} from "@rakazo/ui-web";
 import type { ComponentPropsWithoutRef, ReactElement, ReactNode } from "react";
 import {
   Children,
@@ -72,25 +79,27 @@ export const TableCard = memo(function TableCard({
   const { columns, aligns, rows, schemaKey, dataSignature, numericColumns, minWidths, rowKeys } =
     table;
   const copy = useMarkdownCopy();
+  const [copiedNow, copyText, copyFailed, resetCopy, copyFailedText] = useCopyText();
   const [sort, setSort] = useState<SortState>(null);
   const [page, setPage] = useState(0);
   const [expanded, setExpanded] = useState(false);
+  // The data the copy was taken from: the check mark drops once the rows change.
   const [copiedSignature, setCopiedSignature] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
-  const copiedTimer = useRef<number | undefined>(undefined);
   const announceTimer = useRef<number | undefined>(undefined);
   const expandButtonRef = useRef<HTMLButtonElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogScrollRef = useRef<HTMLElement>(null);
 
-  const copied = copiedSignature === dataSignature;
+  const copied = copiedNow && copiedSignature === dataSignature;
 
   const renderedRowsBySource = useMemo(
     () => new Map(rows.map((row, index) => [row, renderedRows?.[index]])),
     [renderedRows, rows],
   );
   const sortedRows = useMemo(
-    () => (sort ? sortRows(rows, sort.column, sort.direction) : rows),
-    [rows, sort],
+    () => (sort ? sortRows(rows, sort.column, sort.direction, copy.locale) : rows),
+    [copy.locale, rows, sort],
   );
 
   const pageCount = Math.max(1, Math.ceil(sortedRows.length / TABLE_PAGE_SIZE));
@@ -108,13 +117,7 @@ export const TableCard = memo(function TableCard({
     setPage(0);
     setExpanded(false);
   }, [schemaKey]);
-  useEffect(
-    () => () => {
-      window.clearTimeout(copiedTimer.current);
-      window.clearTimeout(announceTimer.current);
-    },
-    [],
-  );
+  useEffect(() => () => window.clearTimeout(announceTimer.current), []);
 
   // Clear then restore so identical successive strings still fire a live-region update.
   const announce = (text: string) => {
@@ -135,16 +138,12 @@ export const TableCard = memo(function TableCard({
   };
 
   const copyRows = () => {
-    if (!navigator.clipboard) return;
-    navigator.clipboard
-      .writeText(tableToTsv(columns, sortedRows))
-      .then(() => {
-        setCopiedSignature(dataSignature);
-        announce(copy.copied);
-        window.clearTimeout(copiedTimer.current);
-        copiedTimer.current = window.setTimeout(() => setCopiedSignature(null), 1500);
-      })
-      .catch(() => {});
+    const signature = dataSignature;
+    void copyText(tableToTsv(columns, sortedRows)).then((ok) => {
+      if (!ok) return;
+      setCopiedSignature(signature);
+      announce(copy.copied);
+    });
   };
 
   const downloadCsv = () => {
@@ -177,40 +176,23 @@ export const TableCard = memo(function TableCard({
     />
   );
 
+  const goToPage = (next: number) => {
+    setPage(next);
+    if (expanded && dialogScrollRef.current) dialogScrollRef.current.scrollTop = 0;
+    announce(copy.pageOf(next + 1, pageCount));
+  };
+
   const pager = showPagination ? (
-    <div className="rk-table-footer">
-      <span className="rk-table-range">
-        {copy.rowRange(
-          safePage * TABLE_PAGE_SIZE + 1,
-          Math.min((safePage + 1) * TABLE_PAGE_SIZE, sortedRows.length),
-          sortedRows.length,
-        )}
-      </span>
-      <button
-        type="button"
-        className="rk-table-tool"
-        aria-label={copy.previousPage}
-        disabled={safePage === 0}
-        onClick={() => {
-          setPage(safePage - 1);
-          announce(copy.pageOf(safePage, pageCount));
-        }}
-      >
-        <ChevronLeftIcon />
-      </button>
-      <button
-        type="button"
-        className="rk-table-tool"
-        aria-label={copy.nextPage}
-        disabled={safePage >= pageCount - 1}
-        onClick={() => {
-          setPage(safePage + 1);
-          announce(copy.pageOf(safePage + 2, pageCount));
-        }}
-      >
-        <ChevronRightIcon />
-      </button>
-    </div>
+    <TablePager
+      range={copy.rowRange(
+        safePage * TABLE_PAGE_SIZE + 1,
+        Math.min((safePage + 1) * TABLE_PAGE_SIZE, sortedRows.length),
+        sortedRows.length,
+      )}
+      page={safePage}
+      pageCount={pageCount}
+      onPage={goToPage}
+    />
   ) : (
     <div className="rk-table-footer">
       <span className="rk-table-range">{copy.rowCount(sortedRows.length)}</span>
@@ -265,6 +247,12 @@ export const TableCard = memo(function TableCard({
 
   return (
     <Dialog open={expanded} onOpenChange={setExpanded}>
+      <CopyTextFallback
+        open={copyFailed}
+        onOpenChange={resetCopy}
+        text={copyFailedText}
+        label={copy.copyRows}
+      />
       <div className="rk-table-card rk-table-box" data-testid="table-card">
         {/* Keep the live region in the active view — dialog content is outside the card. */}
         {expanded ? null : status}
@@ -288,6 +276,7 @@ export const TableCard = memo(function TableCard({
         {/* biome-ignore-start lint/a11y/noNoninteractiveTabindex: a scrollable region must
             be keyboard-focusable (WCAG 2.1.1 / axe scrollable-region-focusable). */}
         <section
+          ref={dialogScrollRef}
           className="rk-table-scroll rk-table-dialog-scroll"
           aria-label={copy.table}
           tabIndex={0}
@@ -300,6 +289,65 @@ export const TableCard = memo(function TableCard({
     </Dialog>
   );
 });
+
+/**
+ * Previous and Next disable at the ends of the table. The pressed button can disable on the page it
+ * turns to, and the other one may only enable then, so focus moves after that page renders.
+ */
+function TablePager({
+  range,
+  page,
+  pageCount,
+  onPage,
+}: {
+  range: string;
+  page: number;
+  pageCount: number;
+  onPage: (page: number) => void;
+}) {
+  const copy = useMarkdownCopy();
+  const previousRef = useRef<HTMLButtonElement>(null);
+  const nextRef = useRef<HTMLButtonElement>(null);
+  const pressed = useRef<"previous" | "next" | null>(null);
+  useEffect(() => {
+    if (pressed.current === "previous" && previousRef.current?.disabled) {
+      nextRef.current?.focus();
+    }
+    if (pressed.current === "next" && nextRef.current?.disabled) {
+      previousRef.current?.focus();
+    }
+    pressed.current = null;
+  });
+  const turnTo = (next: number, which: "previous" | "next") => {
+    pressed.current = which;
+    onPage(next);
+  };
+  return (
+    <div className="rk-table-footer">
+      <span className="rk-table-range">{range}</span>
+      <button
+        ref={previousRef}
+        type="button"
+        className="rk-table-tool"
+        aria-label={copy.previousPage}
+        disabled={page === 0}
+        onClick={() => turnTo(page - 1, "previous")}
+      >
+        <ChevronLeftIcon />
+      </button>
+      <button
+        ref={nextRef}
+        type="button"
+        className="rk-table-tool"
+        aria-label={copy.nextPage}
+        disabled={page >= pageCount - 1}
+        onClick={() => turnTo(page + 1, "next")}
+      >
+        <ChevronRightIcon />
+      </button>
+    </div>
+  );
+}
 
 function TableView({
   columns,

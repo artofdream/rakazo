@@ -31,6 +31,19 @@ Computer usage is recorded at several boundaries:
   separate outcomes. Count accepted creates/resumes for start usage; recoveries are shown separately
   because their quota treatment depends on the provider.
 - `computer.suspended`: successful idle or active-limit suspension, with the active duration.
+- `sandbox.wait`: provider readiness and stop waits, with the sandbox id, state, hydration, snapshot
+  status and timestamps, stop status and timestamps, and elapsed time. Unchanged polls produce no
+  extra lines; advancing snapshot or stop attempt timestamps count as changes. An immediate
+  success produces none. Giving up on a recovery or forcing a stop records the final observed
+  state and elapsed time. Wait failures are warnings because background jobs may retry.
+  A requested recovery or update that fails because its provider is unavailable or unresponsive
+  reports a fixed failure reason with computer and bot correlation ids to the optional error
+  collector; provider error text and cause chains are excluded from that report.
+- `computer.maintenance_refused`: a recovery or update refused as busy, with its guard reason and
+  the computer state and control reservation as last read. A refused conditional claim means
+  the state may have changed, or an active run or execution lease prevented maintenance.
+- `computer.checkpoint_skipped`: replacement continuing from the last saved workspace after
+  a checkpoint failed or the old sandbox disappeared, with the action and last workspace save time.
 
 These records use fixed metadata, opaque correlation IDs, durations, and booleans. They do not add
 prompts, responses, filenames, file contents, command arguments, or credentials. Request/job trace
@@ -61,6 +74,46 @@ Track accepted starts per hour/day, rate-limit refusals, first-use tools, and th
 attempts needing no computer before tuning `SANDBOX_IDLE_MS`. Increasing the idle window reduces
 resumes between nearby uses but increases billed runtime; changing it does not remove unnecessary
 starts caused by tools. Provider rolling-window limits remain the source of truth for quota.
+
+## Browser memory
+
+On Boat computers, `computer.page_browser_health` records available and total guest VM memory
+in bytes alongside the open tab count for the browser on the tool's display. Successful
+`browser_navigate`, `browser_snapshot`, and `browser_act` calls report at most once per browser
+per minute per process. A `computer.page_browser_failed` event includes the same measurements if
+the helper returned them. A call that could not finish counting tabs reports memory alone. Older helpers
+report failures without these measurements until the computer prepares the new helper.
+
+Use `sandbox.provider_ref` to find the VM in the provider dashboard and `sandbox.id` to find
+related Rakazo failures. The memory figures include the whole guest, so check the process list
+when memory falls with the tab count steady. The samples cover page-tool activity.
+
+For example, chart both series for an affected sandbox in Axiom:
+
+```apl
+['YOUR_DATASET']
+| where message in ('computer.page_browser_health', 'computer.page_browser_failed')
+| where ['sandbox.id'] == 'SANDBOX_ID'
+| summarize availableBytes=min(['computer.memory.available_bytes']),
+    openTabs=max(['browser.tabs']) by bin(_time, 1m)
+```
+
+For an alert, start by looking for sustained low available RAM across several sampled minutes
+for the same sandbox. Keep the tab count as diagnostic context.
+
+## Scheduled routines
+
+`routine.paused_after_failures` records an automatic pause with `routine.id`,
+`space.id`, `bot.id`, `routine.failure_count`, and a fixed `run.failure_kind`.
+Alert on this event if an operator should review routines that need attention.
+
+For routines that keep running, group `agent.tool.completed` events with
+`tool.outcome=error` by `routine.id` and `tool`. Count distinct `run.id` values
+in a short window so several retries inside one run do not look like a failing
+schedule. Nonzero shell exits count as tool errors. Use `run.trigger` to compare
+interactive and scheduled runs. A completed run can still have failed tool
+calls, and repeated tool errors warrant investigation even when the run
+finishes. These logs omit tool inputs, outputs, and error text.
 
 ## Error reporting
 
@@ -112,6 +165,13 @@ best effort, and flushed when the worker shuts down; collector failures do not f
 The standard `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` are
 also passed through, for a collector that takes traces at a different address.
 
+Traces are sent as JSON. For a collector that accepts only protobuf, set
+`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` to choose
+it for traces alone. gRPC is not supported.
+
+A worker that cannot deliver traces logs `OTLP trace export failed` once, and again only after an
+export has succeeded in between.
+
 ## Product analytics
 
 Product analytics is off by default. To enable the PostHog adapter, set
@@ -124,9 +184,11 @@ secret to the browser or collector. Set `ANALYTICS_PROVIDER=none` to disable it.
 The public website uses its separate `PUBLIC_POSTHOG_KEY` configuration.
 
 The backend sends account creation, session creation, fixed screen names, message
-counts, and run starts/outcomes. Run events include the shared trigger enum;
+counts, run starts/outcomes, and (on billing deployments) signup survey answers with
+email addresses redacted from free-text responses (other user-typed text in those
+two optional fields is sent as entered). Run events include the shared trigger enum;
 analytics does not read or classify error text. User identifiers are pseudonymized
-with the server-only secret. No names,
+with the server-only secret. Aside from those email-redacted signup survey fields, no names,
 emails, prompts, responses, message text, DOM, URLs, search parameters, document
 contents, request metadata, or raw errors are exported. There is no browser or
 mobile analytics SDK, autocapture, session replay, or third-party script.
@@ -145,6 +207,7 @@ The API and worker append a row to `security_events` and write a `security.event
 
 - sign-up, sign-in, sign-out, and failed sign-in or sign-up
 - session revocation, password and passkey changes, and account deletion
+- accounts the identity provider deactivated or reactivated ([SCIM](./self-host-accounts.md#directory-provisioning-scim))
 - model, MCP, connector, voice, memory, and secret credentials created, changed, or removed
 - deployment settings changes, approval decisions, and approval policy changes
 - refused private or internal destinations (`egress.refused`) and auth rate-limit hits
@@ -281,9 +344,9 @@ check alerts when a sink is configured but the shipper is not running.
 Alert in the destination, not on the host. Starting points, written as Axiom APL here but plain
 filters in any log store:
 
-| Alert | Query |
-| --- | --- |
-| Login with an unnamed key | `where event == "ssh.login" and key_name == "unknown"` |
-| Watched file changed | `where event == "file.change"` outside your own deploys and maintenance |
+| Alert                               | Query                                                                                                 |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Login with an unnamed key           | `where event == "ssh.login" and key_name == "unknown"`                                                |
+| Watched file changed                | `where event == "file.change"` outside your own deploys and maintenance                               |
 | Root use outside the deploy account | `where (event == "sudo.command" and user != "deploy") or event == "su" or event == "identity.change"` |
-| Shipping stopped | no `shipper.heartbeat` from a `host` for more than two heartbeat intervals |
+| Shipping stopped                    | no `shipper.heartbeat` from a `host` for more than two heartbeat intervals                            |

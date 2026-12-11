@@ -1,8 +1,9 @@
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import type { TransactionalEmail } from "@rakazo/adapter-kit";
 import type * as Db from "@rakazo/db";
-import { bootstrapUserSpace, recordSecurityEvent } from "@rakazo/db";
+import { bootstrapUserSpace, recordSecurityEvent, SpaceDeletionInProgressError } from "@rakazo/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthEnv } from "./index.js";
 import { CLIENT_IP_HEADER, createAuth } from "./index.js";
 
 // Exercise Better Auth's real routing, password hashing, verification and
@@ -31,6 +32,7 @@ vi.mock("better-auth/adapters/prisma", async () => {
 vi.mock("@rakazo/db", async (original) => ({
   ...(await original<typeof Db>()),
   bootstrapUserSpace: vi.fn(async () => ({ spaceId: "space-1" })),
+  leaveInvitedSpaces: vi.fn(async () => ({ ownedOrganizationIds: [] })),
   recordSecurityEvent: vi.fn(async () => undefined),
 }));
 
@@ -41,6 +43,7 @@ function fixture({
   webOrigin = "http://web.example.test",
   requestOrigin,
   stalledDelivery = false,
+  ...hooks
 }: {
   allowlist?: string;
   delivery?: boolean;
@@ -49,7 +52,16 @@ function fixture({
   requestOrigin?: string;
   /** The provider accepts the message but never settles, like a hung SMTP connection. */
   stalledDelivery?: boolean;
-} = {}) {
+} & Pick<
+  AuthEnv,
+  | "admitsSignup"
+  | "afterDeleteSession"
+  | "afterReplaceSession"
+  | "beforeDeleteUser"
+  | "afterDeleteUser"
+  | "analytics"
+  | "partnerProgram"
+> = {}) {
   const data: Record<string, Record<string, unknown>[]> = {
     user: [],
     account: [],
@@ -90,9 +102,13 @@ function fixture({
         const user = data.user!.find((row) => row.id === where.id || row.email === where.email);
         return user ? { locale: user.locale ?? null } : null;
       }),
-      findMany: vi.fn(async () =>
+      findMany: vi.fn(async ({ where }: { where?: { id?: { not?: string } } } = {}) =>
         data
-          .user!.filter((user) => !String(user.email).toLowerCase().endsWith("@messaging.invalid"))
+          .user!.filter(
+            (user) =>
+              user.id !== where?.id?.not &&
+              !String(user.email).toLowerCase().endsWith("@messaging.invalid"),
+          )
           .slice(0, 2)
           .map((user) => ({ id: String(user.id) })),
       ),
@@ -123,6 +139,11 @@ function fixture({
     member: { findMany: vi.fn(async () => []) },
     messagingIdentity: { deleteMany: vi.fn(async () => ({ count: 0 })) },
     messagingLinkCode: { deleteMany: vi.fn(async () => ({ count: 0 })) },
+    pageApp: {
+      deleteMany: vi.fn(async () => ({ count: 0 })),
+      updateMany: vi.fn(async () => ({ count: 0 })),
+    },
+    account: { deleteMany: vi.fn(async () => ({ count: 0 })) },
     userDevice: { updateMany: vi.fn(async () => ({ count: 0 })) },
     passkey: {
       deleteMany: vi.fn(async ({ where }: { where: { userId: string } }) => {
@@ -135,9 +156,11 @@ function fixture({
     },
     organization: { deleteMany: vi.fn(async () => ({ count: 0 })) },
     spaceMember: {
-      findFirst: vi.fn(async ({ where }: { where: { userId: string } }) =>
-        members.has(where.userId) ? { spaceId: "space-1" } : null,
-      ),
+      findFirst: vi.fn(async ({ where }: { where: { userId: string | { in: string[] } } }) => {
+        const ids = typeof where.userId === "string" ? [where.userId] : where.userId.in;
+        const userId = ids.find((id) => members.has(id));
+        return userId ? { spaceId: "space-1", userId } : null;
+      }),
     },
   };
   vi.mocked(bootstrapUserSpace).mockImplementation(async (_prisma, user) => {
@@ -146,6 +169,7 @@ function fixture({
   });
   const secret = "offline-auth-secret-at-least-32-characters";
   const auth = createAuth(prisma as never, {
+    ...hooks,
     secret,
     baseURL,
     webOrigin,
@@ -261,6 +285,90 @@ function fixture({
 }
 
 beforeEach(() => vi.clearAllMocks());
+
+it("stores validated signup attribution once, hides it from auth responses, and captures it", async () => {
+  const analytics = {
+    capture: vi.fn(),
+    setPersonProperties: vi.fn(),
+    flush: vi.fn(async () => undefined),
+  };
+  const f = fixture({ analytics });
+  const attribution = { surface: "web", utmSource: "community", utmCampaign: "launch" };
+  const response = await f.auth.handler(
+    new Request("http://auth.example.test/api/auth/sign-up/email", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://web.example.test",
+        cookie: `rakazo_signup_attribution=${encodeURIComponent(JSON.stringify(attribution))}`,
+        "x-rakazo-signup-surface": "android",
+      },
+      body: JSON.stringify({
+        email: "new@example.test",
+        password: "offline-password12",
+        name: "New User",
+      }),
+    }),
+  );
+  expect(response.status, await response.clone().text()).toBe(200);
+  expect(f.data.user![0]).toMatchObject({
+    signupSurface: "android",
+    signupUtmSource: "community",
+    signupUtmCampaign: "launch",
+  });
+  const body = await response.json();
+  expect(body).toHaveProperty("user.id");
+  expect(body).not.toHaveProperty("user.signupSurface");
+  expect(body).not.toHaveProperty("user.signupUtmSource");
+  expect(analytics.capture).toHaveBeenCalledWith(
+    expect.any(String),
+    {
+      name: "account_created",
+      ...attribution,
+      surface: "android",
+    },
+    { id: expect.any(String), at: expect.any(Date) },
+  );
+  await f.signin("new@example.test");
+  expect(f.data.user![0]).toMatchObject({
+    signupSurface: "android",
+    signupUtmSource: "community",
+    signupUtmCampaign: "launch",
+  });
+});
+
+it("keeps the partner link click a signup came from and reports the signup to the program", async () => {
+  const partnerProgram = {
+    trackSignup: vi.fn(async () => undefined),
+    trackSale: vi.fn(async () => undefined),
+    refundSale: vi.fn(async () => "withdrawn" as const),
+  };
+  const f = fixture({ partnerProgram });
+  const response = await f.auth.handler(
+    new Request("http://auth.example.test/api/auth/sign-up/email", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://web.example.test",
+        cookie: "rakazo_partner_click=click_1",
+      },
+      body: JSON.stringify({
+        email: "partner@example.test",
+        password: "offline-password12",
+        name: "Referred User",
+      }),
+    }),
+  );
+  expect(response.status, await response.clone().text()).toBe(200);
+  expect(f.data.user![0]).toMatchObject({ signupPartnerClickId: "click_1" });
+  expect(await response.json()).not.toHaveProperty("user.signupPartnerClickId");
+  expect(partnerProgram.trackSignup).toHaveBeenCalledWith({
+    clickId: "click_1",
+    customerId: f.data.user![0]!.id,
+    name: "Referred User",
+    email: "partner@example.test",
+  });
+});
 
 describe("client address and security events", () => {
   const signInWith = (f: ReturnType<typeof fixture>, headers: Record<string, string>) =>
@@ -600,6 +708,37 @@ describe("session credentials", () => {
     const deleted = await f.request("/delete-user", { password: "offline-password12" }, token);
     expect(deleted.status).toBe(200);
     expect(f.data.user).toHaveLength(0);
+  });
+
+  it("answers a deletion already under way with a conflict and keeps the account", async () => {
+    const afterDeleteUser = vi.fn(async (_userId: string) => undefined);
+    const f = fixture({
+      delivery: false,
+      beforeDeleteUser: async () => {
+        throw new SpaceDeletionInProgressError();
+      },
+      afterDeleteUser,
+    });
+    const { token } = (await (await f.signup()).json()) as { token: string };
+    const response = await f.request("/delete-user", { password: "offline-password12" }, token);
+    expect(response.status).toBe(409);
+    expect(f.data.user).toHaveLength(1);
+    expect(afterDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it("runs the after-deletion hook once the account is gone", async () => {
+    const remaining: number[] = [];
+    const f = fixture({
+      delivery: false,
+      afterDeleteUser: async () => {
+        remaining.push(f.data.user!.length);
+      },
+    });
+    const { token } = (await (await f.signup()).json()) as { token: string };
+    expect(
+      (await f.request("/delete-user", { password: "offline-password12" }, token)).status,
+    ).toBe(200);
+    expect(remaining).toEqual([0]);
   });
 });
 
@@ -944,7 +1083,12 @@ describe("passkeys", () => {
     const f = fixture({ baseURL: "https://auth.example.test", webOrigin, ...options });
     const call = async (
       path: string,
-      { body, token, cookie }: { body?: unknown; token?: string; cookie?: string } = {},
+      {
+        body,
+        token,
+        cookie,
+        headers,
+      }: { body?: unknown; token?: string; cookie?: string; headers?: Record<string, string> } = {},
     ) =>
       f.auth.handler(
         new Request(`https://auth.example.test/api/auth${path}`, {
@@ -954,6 +1098,7 @@ describe("passkeys", () => {
             origin: webOrigin,
             ...(token ? { authorization: `Bearer ${token}` } : {}),
             ...(cookie ? { cookie } : {}),
+            ...headers,
           },
           body: body ? JSON.stringify(body) : undefined,
         }),
@@ -969,12 +1114,13 @@ describe("passkeys", () => {
         body: { response: authenticator.create(challenge) },
       });
     };
-    const signInWithPasskey = async () => {
+    const signInWithPasskey = async (headers?: Record<string, string>) => {
       const options = await call("/passkey/generate-authenticate-options");
       const { challenge } = (await options.json()) as { challenge: string };
       return call("/passkey/verify-authentication", {
         cookie: challengeCookie(options),
         body: { response: authenticator.get(challenge) },
+        headers,
       });
     };
     return { ...f, call, register, signInWithPasskey };
@@ -1081,30 +1227,96 @@ describe("passkeys", () => {
     const f = fixture({ webOrigin: "http://web.example.test" });
     expect(f.auth.passkeyRpId).toBeNull();
     expect((await f.request("/passkey/generate-authenticate-options")).status).toBe(404);
+    expect((await f.request("/mobile-passkey/start", { method: "POST" })).status).toBe(404);
+  });
+
+  it("hands a PKCE-bound one-time code to mobile after browser passkey sign-in", async () => {
+    const f = passkeyFixture({ delivery: false });
+    const { token } = (await (await f.signup()).json()) as { token: string };
+    expect((await f.register(token)).status).toBe(200);
+
+    const started = await f.auth.handler(
+      new Request("https://auth.example.test/api/auth/mobile-passkey/start", {
+        method: "POST",
+        headers: { origin: "rakazo://" },
+      }),
+    );
+    expect(started.status).toBe(200);
+    const { url, verifier } = (await started.json()) as { url: string; verifier: string };
+    expect(new URL(url).origin).toBe(webOrigin);
+    const challenge = new URL(url).searchParams.get("challenge")!;
+    expect(challenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    const page = await f.auth.handler(
+      new Request(`https://auth.example.test/api/auth/mobile-passkey?challenge=${challenge}`),
+    );
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(
+      (await f.auth.handler(new Request("https://auth.example.test/api/auth/mobile-passkey")))
+        .status,
+    ).toBe(400);
+
+    const verified = await f.signInWithPasskey({ "x-mobile-passkey-challenge": challenge });
+    expect(verified.status).toBe(200);
+    const code = verified.headers.get("x-mobile-passkey-code")!;
+    expect(code).toBeTruthy();
+    expect(JSON.stringify(f.data.verification)).not.toContain(code);
+
+    const exchange = (body: Record<string, string>) =>
+      f.auth.handler(
+        new Request("https://auth.example.test/api/auth/mobile-passkey/exchange", {
+          method: "POST",
+          headers: { origin: "rakazo://", "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    const exchanged = await exchange({ code, verifier });
+    expect(exchanged.status).toBe(200);
+    const { token: mobileToken } = (await exchanged.json()) as { token: string };
+    expect(
+      await f.auth.api.getSession({
+        headers: new Headers({ authorization: `Bearer ${mobileToken}` }),
+      }),
+    ).toMatchObject({ user: { id: f.data.user![0]!.id } });
+
+    // Code is one-time only.
+    expect((await exchange({ code, verifier })).status).toBe(400);
+
+    // Wrong verifier fails and spends the code so it cannot be retried.
+    const verified2 = await f.signInWithPasskey({ "x-mobile-passkey-challenge": challenge });
+    const code2 = verified2.headers.get("x-mobile-passkey-code")!;
+    expect((await exchange({ code: code2, verifier: "wrong-verifier" })).status).toBe(400);
+    expect((await exchange({ code: code2, verifier })).status).toBe(400);
   });
 });
 
 describe("account export tokens", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("names the issuing user once, and stores only a hash", async () => {
+  it("names the issuing user until spent, and stores only a hash", async () => {
     const f = fixture({ delivery: false });
     const token = await f.auth.issueAccountExportToken("user-a");
     const other = await f.auth.issueAccountExportToken("user-b");
     expect(JSON.stringify(f.data.verification)).not.toContain(token);
-    expect(await f.auth.consumeAccountExportToken(token)).toBe("user-a");
-    expect(await f.auth.consumeAccountExportToken(token)).toBeNull();
-    expect(await f.auth.consumeAccountExportToken(other)).toBe("user-b");
-    expect(await f.auth.consumeAccountExportToken("")).toBeNull();
-    expect(await f.auth.consumeAccountExportToken("made-up")).toBeNull();
+    expect(await f.auth.readAccountExportToken(token)).toBe("user-a");
+    expect(await f.auth.readAccountExportToken(token)).toBe("user-a");
+    expect(await f.auth.spendAccountExportToken(token)).toBe("user-a");
+    expect(await f.auth.readAccountExportToken(token)).toBeNull();
+    expect(await f.auth.spendAccountExportToken(token)).toBeNull();
+    expect(await f.auth.readAccountExportToken(other)).toBe("user-b");
+    expect(await f.auth.readAccountExportToken("")).toBeNull();
+    expect(await f.auth.readAccountExportToken("made-up")).toBeNull();
   });
 
-  it("expires after a minute", async () => {
+  it("expires after a minute, but a download that started in time can still spend it", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const f = fixture({ delivery: false });
     const token = await f.auth.issueAccountExportToken("user-a");
     vi.setSystemTime(Date.now() + 60_000);
-    expect(await f.auth.consumeAccountExportToken(token)).toBeNull();
+    expect(await f.auth.readAccountExportToken(token)).toBeNull();
+    expect(await f.auth.spendAccountExportToken(token)).toBe("user-a");
   });
 });
 
@@ -1220,3 +1432,125 @@ function cbor(value: unknown): Buffer {
   }
   throw new Error("unsupported CBOR value");
 }
+
+describe("deployments that admit signups only from some requests", () => {
+  const password = "offline-password12";
+
+  it("creates any number of accounts from accepted requests and none from others", async () => {
+    let accepted = true;
+    const admitsSignup = vi.fn(() => accepted);
+    const f = fixture({ admitsSignup });
+    expect((await f.signup("owner@example.test")).status).toBe(200);
+    expect((await f.signup("second@example.test")).status).toBe(200);
+    expect(admitsSignup).toHaveBeenCalledWith(expect.any(Headers));
+
+    accepted = false;
+    const stranger = await f.signup("stranger@example.test");
+    expect(stranger.status).toBe(400);
+    expect(await stranger.json()).toMatchObject({ code: "REGISTRATION_CLOSED" });
+    const sent = f.messages.length;
+    expect((await f.sendCode("stranger@example.test")).status).toBe(200);
+    expect(f.messages).toHaveLength(sent);
+    expect(f.data.user!.map((user) => user.email)).toEqual([
+      "owner@example.test",
+      "second@example.test",
+    ]);
+    expect((await f.signin("second@example.test")).status).toBe(200);
+  });
+
+  it("refuses a first session to an account made outside an accepted request", async () => {
+    const f = fixture({ delivery: false, admitsSignup: () => false });
+    const now = new Date();
+    f.data.user!.push({
+      id: "late-user",
+      name: "Late",
+      email: "late@example.test",
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    f.data.account!.push({
+      id: "account-late-user",
+      userId: "late-user",
+      providerId: "credential",
+      accountId: "late-user",
+      password: await (await f.auth.$context).password.hash(password),
+      createdAt: now,
+      updatedAt: now,
+    });
+    const response = await f.signin("late@example.test");
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "REGISTRATION_CLOSED" });
+    expect(f.members.has("late-user")).toBe(false);
+  });
+
+  it("keeps registration open on other deployments", async () => {
+    const f = fixture({ delivery: false });
+    expect((await f.signup("owner@example.test")).status).toBe(200);
+    expect((await f.signup("someone@example.test")).status).toBe(200);
+  });
+});
+
+describe("ending sessions", () => {
+  const sessionIds = (rows: Record<string, unknown>[]) => rows.map((row) => String(row.id));
+
+  async function signedInTwice() {
+    const afterDeleteSession = vi.fn(async (_session: { id: string; userId: string }) => {});
+    const afterReplaceSession = vi.fn(
+      async (
+        _previous: { id: string; userId: string },
+        _next: { id: string; userId: string },
+      ) => {},
+    );
+    const f = fixture({ afterDeleteSession, afterReplaceSession });
+    const { token: first } = (await (await f.signup()).json()) as { token: string };
+    const { token: second } = (await (await f.signin()).json()) as { token: string };
+    const ids = sessionIds(f.data.session!);
+    expect(ids).toHaveLength(2);
+    return { f, first, second, ids, afterDeleteSession, afterReplaceSession };
+  }
+  const ended = (hook: { mock: { calls: [{ id: string }, ...unknown[]][] } }) =>
+    hook.mock.calls.map(([session]) => session.id).sort();
+
+  it("reports every session a password reset ends", async () => {
+    const { f, ids, afterDeleteSession } = await signedInTwice();
+    await f.request("/request-password-reset", { email: "approved@example.test" });
+    const token = f.messages.at(-1)!.text.match(/reset-password\/([^?\s]+)/)![1]!;
+    const reset = await f.request("/reset-password", { token, newPassword: "offline-password34" });
+    expect(reset.status).toBe(200);
+    expect(f.data.session).toHaveLength(0);
+    expect(ended(afterDeleteSession)).toEqual([...ids].sort());
+  });
+
+  it("still reports an ended session when its page apps could not be removed", async () => {
+    const { f, first, ids, afterDeleteSession } = await signedInTwice();
+    vi.mocked(f.prisma.pageApp.deleteMany).mockRejectedValue(new Error("database unavailable"));
+    await f.request("/sign-out", {}, first);
+    expect(ended(afterDeleteSession)).toEqual([ids[0]]);
+  });
+
+  it("reports every session that signing out everywhere ends", async () => {
+    const { f, first, ids, afterDeleteSession } = await signedInTwice();
+    expect((await f.request("/revoke-sessions", {}, first)).status).toBe(200);
+    expect(ended(afterDeleteSession)).toEqual([...ids].sort());
+  });
+
+  it("reports the other sessions a password change ends and moves the caller's own", async () => {
+    const { f, second, ids, afterDeleteSession, afterReplaceSession } = await signedInTwice();
+    const changed = await f.request(
+      "/change-password",
+      {
+        currentPassword: "offline-password12",
+        newPassword: "offline-password34",
+        revokeOtherSessions: true,
+      },
+      second,
+    );
+    expect(changed.status).toBe(200);
+    expect(ended(afterDeleteSession)).toEqual([ids[0]]);
+    expect(afterReplaceSession).toHaveBeenCalledTimes(1);
+    const [previous, next] = afterReplaceSession.mock.calls[0]!;
+    expect(previous.id).toBe(ids[1]);
+    expect(sessionIds(f.data.session!)).toEqual([next.id]);
+  });
+});

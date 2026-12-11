@@ -1,16 +1,19 @@
 import { I18nProvider } from "@lingui/react";
 import type { MessageBlock, ThreadMessage } from "@rakazo/contracts";
-import { BOT_COLOR_LIST, instructionUpdateDiff } from "@rakazo/core";
+import { BOT_COLOR_LIST } from "@rakazo/contracts";
+import { instructionUpdateDiff } from "@rakazo/core";
 import type { GroupAvatarMember } from "@rakazo/ui-web";
 import { Button } from "@rakazo/ui-web";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { bootstrapI18n, i18n } from "../../src/lib/i18n";
-import { queryClient } from "../../src/lib/query";
-import type { ResolvedAppearance } from "../../src/lib/ui-appearance";
-import { applyResolvedAppearance } from "../../src/lib/ui-appearance";
+import { bootstrapI18n, i18n } from "../../src/lib/locale/i18n";
+import type { ResolvedAppearance } from "../../src/lib/preferences/ui-appearance";
+import { applyResolvedAppearance } from "../../src/lib/preferences/ui-appearance";
+import { queryClient } from "../../src/lib/query/query";
 import "../../src/styles.css";
+import { emailDraftAsk, postDraftAsk } from "./draft-fixtures";
+import { productCards, restockChat } from "./product-fixtures";
 import { BOT, FixtureTranscript } from "./thread-fixture";
 
 // Every chat surface over fake data, so consistency can be checked without a backend.
@@ -18,6 +21,20 @@ import { BOT, FixtureTranscript } from "./thread-fixture";
 
 const SCOUT = { botId: "bot-2", name: "Scout", color: botColor("green") };
 const LEDGER = { botId: "bot-3", name: "Ledger", color: botColor("red") };
+const INSTRUCTIONS_BEFORE = [
+  "Reply in English.",
+  "Sign off as the team, never by name.",
+  "Draft replies; ask before sending.",
+  "Flag invoices over 500.",
+  "Summarize long threads in bullets.",
+  "Skip newsletters.",
+  "Archive receipts after filing them.",
+  "Never share calendar details.",
+].join("\n");
+const INSTRUCTIONS_AFTER = INSTRUCTIONS_BEFORE.replace(
+  "Summarize long threads in bullets.",
+  "Keep summaries to one paragraph.",
+);
 
 function botColor(id: string) {
   return BOT_COLOR_LIST.find((color) => color.id === id)!.hex;
@@ -185,10 +202,76 @@ const approvalActions = [
   { id: "always", label: "Always allow this tool" },
   { id: "deny", label: "Deny" },
 ];
+const batchedAppAction: Scenario = {
+  id: "batched-app-action",
+  label: "Batched app action",
+  messages: [
+    bot([
+      {
+        kind: "ask",
+        approvalEffectId: "batch-effect",
+        text: "Allow Googledrive create file, Gmail send email?",
+        detail:
+          "Googledrive create file\nFile name: Workshop notes.txt\n\nGmail send email\nTo email: sam@example.test\n\nGoogledrive create file\nText content: The workshop starts at ten on Friday. We will review the sample designs and choose two to prototype. Please bring a sketch and one question for the group. After the session, we will collect feedback and share the next steps.",
+        status: "pending",
+        actions: approvalActions,
+      },
+    ]),
+  ],
+};
+const postDraft: Scenario = {
+  id: "post-draft",
+  label: "Post draft",
+  messages: [bot([postDraftAsk], { runId: "post-run" })],
+};
 const approvals: Scenario = {
   id: "approvals",
   label: "Approvals",
   messages: [
+    bot([emailDraftAsk], { runId: "draft-run" }),
+    // A tool's server asking mid-call; its text is the server's, so markdown stays literal.
+    bot([
+      {
+        kind: "tool_question",
+        question: {
+          source: "Tool gateway",
+          message: "Run **send_email** to sam@example.test?",
+          fields: [
+            { name: "approve", label: "Approve this call", required: true, type: "boolean" },
+            {
+              name: "reason",
+              label: "Reason",
+              description: "Shown in the audit log",
+              required: false,
+              type: "text",
+              maxLength: 200,
+            },
+            {
+              name: "scope",
+              label: "Scope",
+              required: true,
+              type: "choice",
+              options: [
+                { value: "once", label: "This call" },
+                { value: "session", label: "This session" },
+              ],
+            },
+          ],
+        },
+        status: "pending",
+        expiresAt: "2026-10-26T09:10:00.000Z",
+        publicKey: "gallery-key",
+      },
+    ]),
+    bot([
+      {
+        kind: "tool_question",
+        question: { source: "Tool gateway", message: "Delete the draft?", fields: [] },
+        status: "declined",
+        expiresAt: "2026-10-26T09:10:00.000Z",
+        publicKey: "gallery-key",
+      },
+    ]),
     bot([
       {
         kind: "ask",
@@ -212,6 +295,53 @@ const approvals: Scenario = {
     bot([
       {
         kind: "ask",
+        approvalEffectId: "scoped-batch",
+        text: "Allow Notes rename note, Notes archive note?",
+        detail:
+          "Notes Personal\ntools.notes.renameNote\ntools.notes.archiveNote\nNotes rename note\nTitle: Trip notes",
+        status: "pending",
+        actions: [
+          { id: "allow", label: "Allow once" },
+          { id: "always", label: "Always allow these tools" },
+          { id: "deny", label: "Deny" },
+        ],
+      },
+    ]),
+    bot([
+      {
+        // As the adapters' purchase card words a pay click, with the order lines the page lists.
+        kind: "ask",
+        approvalEffectId: "effect-6",
+        text: "Pay on freshcart.test?",
+        detail: [
+          'Button: "Place order"',
+          "Bananas × 6: $3.00",
+          "Oat milk 1L × 2: $8.40",
+          "Delivery: $6.00",
+          "Total on the page: $17.40",
+          "The button label, items and total are read from the page. The bot has not checked them.",
+        ].join("\n"),
+        detailFormat: "text",
+        receipt: {
+          button: "Place order",
+          items: [
+            { name: "Bananas × 6", amount: "$3.00" },
+            { name: "Oat milk 1L × 2", amount: "$8.40" },
+            { name: "Delivery", amount: "$6.00" },
+          ],
+          amount: "$17.40",
+          amountSource: "page",
+        },
+        status: "pending",
+        actions: [
+          { id: "allow", label: "Allow once" },
+          { id: "deny", label: "Deny" },
+        ],
+      },
+    ]),
+    bot([
+      {
+        kind: "ask",
         approvalEffectId: "effect-3",
         text: "Create the space Marketing?",
         status: "pending",
@@ -229,19 +359,39 @@ const approvals: Scenario = {
         status: "pending",
         instructionUpdate: {
           botId: BOT.botId,
-          before: "Reply in English.",
-          after: "Reply in English. Keep summaries to one paragraph.",
+          before: INSTRUCTIONS_BEFORE,
+          after: INSTRUCTIONS_AFTER,
           reason: "You asked for shorter summaries.",
         },
-        detail: instructionUpdateDiff(
-          "Reply in English.",
-          "Reply in English. Keep summaries to one paragraph.",
-        ),
+        detail: instructionUpdateDiff(INSTRUCTIONS_BEFORE, INSTRUCTIONS_AFTER),
         detailFormat: "code",
         actions: [
           { id: "allow", label: "Apply" },
           { id: "deny", label: "Dismiss" },
         ],
+      },
+    ]),
+    bot([
+      {
+        kind: "ask",
+        approvalEffectId: "effect-6",
+        text: "Update “Groceries”?",
+        routineUpdate: {
+          changes: [
+            {
+              field: "schedule",
+              before: "Every Monday at 10:00 AM",
+              after: "Every Monday at 11:00 AM",
+            },
+            {
+              field: "prompt",
+              before: "Order the usual groceries",
+              after: "Order the usual groceries\nSkip cheddar when it is out of stock",
+            },
+          ],
+        },
+        status: "pending",
+        actions: approvalActions,
       },
     ]),
     bot([
@@ -304,10 +454,10 @@ const secrets: Scenario = {
     bot([
       {
         kind: "ask",
-        text: "I need an API key for the analytics service.",
+        text: "Repository access token for example/project (needs permission to read issues, edit files, and open pull requests)",
         input: "secret",
         purpose: "api_key",
-        credential: { name: "ANALYTICS_KEY", origin: "", auth: { type: "command" } },
+        credential: { name: "repo-token", origin: "", auth: { type: "command" } },
         status: "pending",
       },
     ]),
@@ -406,8 +556,20 @@ const working: Scenario = {
         prUrl: "https://example.test/pull/42",
       },
     ]),
-    bot([{ kind: "computer", state: "Needs you", text: "The site wants a captcha solved." }]),
+    bot(
+      [
+        {
+          kind: "computer",
+          state: "Needs you",
+          text: "Sign in to Harbor Bookings, then hand it back.",
+        },
+      ],
+      { runId: "run-sign-in" },
+    ),
     bot([{ kind: "computer", state: "Working", text: "Filling in the booking form." }]),
+    bot([
+      { kind: "computer", state: "Done", text: "Sign in to the booking site, then hand it back." },
+    ]),
     bot([{ kind: "progress", text: "Checking Sam's calendar…" }]),
   ],
 };
@@ -460,6 +622,42 @@ const team: Scenario = {
   ],
 };
 
+const routine = (
+  change: "created" | "updated" | "enabled" | "disabled" | "deleted",
+  name: string,
+) => message("system", [{ kind: "routine_event", change, name }]);
+const routines: Scenario = {
+  id: "routines",
+  label: "Routine changes",
+  messages: [
+    user("Remind me to stretch every morning."),
+    routine("created", "Morning stretch"),
+    say("Done. I'll remind you at 8:00 every day."),
+    routine("updated", "Morning stretch"),
+    routine("updated", "Morning stretch"),
+    routine("disabled", "Morning stretch"),
+    routine("enabled", "Morning stretch"),
+    say("Back on."),
+    routine("deleted", "Morning stretch"),
+  ],
+};
+
+const feedback: Scenario = {
+  id: "feedback",
+  label: "Feedback receipt",
+  messages: [
+    user("Send a bug report about the blank preview."),
+    bot([
+      {
+        kind: "feedback_receipt",
+        reportId: "example-report-1",
+        reportKind: "bug",
+        description: "The preview stayed blank after I opened a file.",
+      },
+    ]),
+  ],
+};
+
 const rich: Scenario = {
   id: "rich",
   label: "Rich content",
@@ -488,6 +686,7 @@ const rich: Scenario = {
         ],
       },
     ]),
+    bot([productCards]),
     bot([
       {
         kind: "app_connect",
@@ -601,27 +800,64 @@ const calls: Scenario = {
   ],
 };
 
+// Every markdown style a reply can use, so type and weight changes can be judged in one place.
+const textStyles: Scenario = {
+  id: "text-styles",
+  label: "Text styles",
+  messages: [
+    user("Show me the text styles you can use."),
+    say(
+      [
+        "# Heading 1",
+        "## Heading 2",
+        "### Heading 3",
+        "A plain paragraph that runs long enough to wrap, so line height and measure show the way a real answer reads.",
+        "**Bold**, *italic*, ***bold italic***, ~~strikethrough~~, `inline code` and a [link](https://example.test).",
+        String.raw`The area of a circle with radius $r$ is $A = \pi r^2$. Its circumference is:`,
+        String.raw`\[C = 2\pi r\]`,
+        "> A blockquote that also runs long enough to wrap onto a second line.",
+        "- A bullet\n- Another bullet\n  - A nested bullet",
+        "1. **A bold lead-in:** then the rest of the item, long enough to wrap.\n2. A second item",
+        "| Plan | Price |\n| --- | --- |\n| Free | $0 |\n| Pro | $20 |",
+        '```\nconst greeting = "hello";\n```',
+        "---",
+        "A closing paragraph after a rule.",
+      ].join("\n\n"),
+    ),
+  ],
+};
+
+const restock: Scenario = { id: "restock", label: "Restock", messages: restockChat(user, bot) };
 const SCENARIOS: Scenario[] = [
   conversation,
+  textStyles,
   questions,
   approvals,
+  postDraft,
+  batchedAppAction,
   secrets,
   working,
   team,
+  routines,
+  feedback,
   rich,
   calls,
+  restock,
 ];
 
 const IMAGE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="320"><rect width="480" height="320" fill="#d4d4d4"/><circle cx="160" cy="150" r="70" fill="#a3a3a3"/><rect x="250" y="90" width="150" height="120" rx="12" fill="#737373"/></svg>`;
+
+/** A browser on a sign-in page, as a computer card's still of the screen. */
+const SCREEN_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" font-family="Helvetica,Arial,sans-serif"><rect width="1280" height="800" fill="#f5f5f7"/><rect width="1280" height="40" fill="#dfe1e5"/><rect x="12" y="8" width="240" height="32" rx="8" fill="#fff"/><text x="28" y="29" font-size="14" fill="#333">Sign in - Harbor Bookings</text><rect y="40" width="1280" height="48" fill="#fff"/><rect x="96" y="50" width="1088" height="28" rx="14" fill="#f1f3f4"/><text x="116" y="69" font-size="14" fill="#444">bookings.example.test/login</text><rect x="450" y="210" width="380" height="380" rx="16" fill="#fff" stroke="#e3e3e8"/><text x="482" y="262" font-size="26" font-weight="700" fill="#111">Welcome back</text><text x="482" y="290" font-size="15" fill="#666">Sign in to manage your reservations.</text><text x="482" y="334" font-size="13" fill="#444">Email</text><rect x="482" y="344" width="316" height="40" rx="8" fill="#fff" stroke="#ccc"/><text x="482" y="414" font-size="13" fill="#444">Password</text><rect x="482" y="424" width="316" height="40" rx="8" fill="#fff" stroke="#ccc"/><rect x="482" y="500" width="316" height="44" rx="8" fill="#2457f5"/><text x="640" y="528" font-size="15" font-weight="700" fill="#fff" text-anchor="middle">Sign in</text><rect y="764" width="1280" height="36" fill="#1f2023"/><text x="1250" y="787" font-size="13" fill="#ccc" text-anchor="end">4:19 PM</text></svg>`;
 
 // The page has no API; answer the few reads cards make on mount with fake data.
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-  if (url.pathname === "/rpc/artifacts/get")
-    return Response.json({
-      json: { contentBase64: btoa(IMAGE_SVG), mimeType: "image/svg+xml" },
-    });
+  if (url.pathname.startsWith("/api/artifacts/"))
+    return new Response(IMAGE_SVG, { headers: { "content-type": "image/svg+xml" } });
+  if (url.pathname === "/rpc/computer/preview")
+    return Response.json({ json: { image: `data:image/svg+xml;base64,${btoa(SCREEN_SVG)}` } });
   if (url.pathname.startsWith("/rpc/"))
     return Response.json({ json: { message: "Not available in the gallery" } }, { status: 503 });
   return realFetch(input, init);

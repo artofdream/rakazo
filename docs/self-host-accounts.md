@@ -15,17 +15,46 @@ SIGNUP_ALLOWLIST=you@example.com,@company.com
 Server configuration belongs in the operator's environment. App accounts cannot change signup policy,
 server integration credentials, or deployment updates, and cannot read deployment security logs.
 
-There is no app-admin role, first-user privilege, or `ADMINS` list. Workspace owners manage only their own workspace.
+The first account to sign up gets no special rights. Two kinds of admin exist, and neither can
+change server configuration:
 
-`RAKAZO_ADMIN_EMAILS` names accounts, comma-separated, that review plugin submissions, add stdio
-MCP servers ([integrations](self-host-integrations.md)), and, on deployments that sell model
-credits, give free access at `/admin/access`. An account counts only once its email is verified.
-It grants nothing else.
+- **Server admins** are the accounts named in `RAKAZO_ADMIN_EMAILS`, comma-separated, once their
+  email is verified. They review plugin submissions, add stdio MCP servers
+  ([integrations](self-host-integrations.md)), choose the model for everyone
+  ([models](self-host-models.md#default-for-everyone)), and, on deployments that sell model
+  credits, give free access at `/admin/access`. Nothing else.
+- **Organization admins** manage the members of their own organization
+  ([Set up a team](#set-up-a-team)). They have no rights over the server or other organizations.
 
 A free-access grant names an email and gives up to $1,000 of model credits, up to 12 free own-key
 months, or both. Whoever owns an organization with that verified email receives it the next time they
 open the app, whether they signed up before or after the grant. A grant can be revoked until it is
 received.
+
+## Set up a team
+
+A team shares one organization. Everyone in it gets their own private space, and shares the spaces
+they choose.
+
+1. **Let teammates sign up.** An invitation does not bypass signup policy. Keep
+   `SIGNUPS_ENABLED=true` and list the team's addresses or domain in `SIGNUP_ALLOWLIST`, or provision
+   them through [SSO](#openid-connect-sso) or [SCIM](#directory-provisioning-scim).
+2. **Give everyone a model.** Teammates without a model of their own use the
+   [deployment model](./self-host-models.md#deployment-model), billed to the operator's key. Each
+   person can still connect their own.
+3. **Invite them to the organization.** In **Settings → Organization → Members**, enter an email
+   and choose **Invite**. The invitee signs in with that address and chooses **Join**. Without
+   [email](#verification-and-password-recovery-email), nothing is sent: choose **Copy invite link**
+   on the pending invitation and send it yourself. Invitations expire after 7 days.
+4. **Share spaces.** In a space's **Settings**, **Invite** lists organization members to add
+   directly. See [Share a space](./spaces.md#share-a-space).
+
+The owner and admins invite people, change roles and remove members; the owner can't be removed. A
+removed member's spaces that nobody else uses pass to whoever removed them.
+
+SSO and SCIM create accounts but don't add anyone to an organization: invite them after their first
+sign-in. A self-hosted server has no seats or billing unless you
+[set it up](./self-host-billing.md).
 
 ## Email verification and sign-in codes
 
@@ -38,9 +67,45 @@ three attempts. A code can create an account, so it follows the same registratio
 rules as password signup. Signing in with a code to an existing unverified account removes that
 account's password, SSO links and sessions, since nothing proved they belonged to the mailbox
 owner. This is what stops someone who registered another person's address from keeping access.
+A password reset proves the mailbox the same way, so resetting an unverified account's password
+also removes its SSO links, passkeys and paired devices.
 
 Allowlisted signup requires mailbox verification and email delivery, including the first account.
 Without email delivery, use the server-side account bootstrap described below; public signup never marks an address verified or assigns server permissions.
+
+## First-account setup link
+
+For a fresh browser-accessible installation, configure its HTTPS address (or a local loopback
+address) and set these values before starting the stack:
+
+```dotenv
+SIGNUPS_ENABLED=false
+RAKAZO_FIRST_ACCOUNT_SETUP=true
+```
+
+Open the application's address to see the setup screen. On the server, run this command privately
+from the directory where you installed the published images:
+
+```sh
+bash install-images.sh --setup-link
+```
+
+Use the host console, such as the browser terminal in your hosting panel, to run the command.
+If you imported the standalone Docker Compose file, use the filename and project name of the
+running stack. For the default file and project name:
+
+```sh
+docker compose -f docker-compose.standalone.yml exec -T api sh /run/rakazo-secrets/start node dist/cli/first-account-link.js
+```
+
+If your hosting panel has a terminal for the `api` container, run
+`sh /run/rakazo-secrets/start node dist/cli/first-account-link.js` there.
+
+Open the link in your browser and set your email and password. The link grants permission to create
+the first account. Keep it private and out of shared logs. It expires after 15 minutes. Running the
+command again replaces the previous link. Setup closes permanently after the account is created.
+Public signups remain closed. The first account has its own workspace and no server privileges.
+Open setup in a browser, then use the same account to sign in on desktop or mobile.
 
 ## Installations without email
 
@@ -57,6 +122,26 @@ unset OWNER_EMAIL OWNER_PASSWORD
 
 For a source checkout, use `-f infra/compose/docker-compose.yml` instead. This creates an ordinary verified account and a personal workspace, with no server privileges. For an existing unverified account, its password must match before it can be verified; an existing verified account is left unchanged.
 Keep an installation without email on a trusted local network.
+
+### Reset a password without email
+
+To reset any account's password from the server (including accounts that previously used only SSO or passkeys), run `admin.js account password-reset` in the `api` container with the account's email or user ID:
+
+```bash
+# Interactive hidden prompt
+docker compose --env-file .env -f docker-compose.images.yml exec api \
+  node dist/cli/admin.js account password-reset person@example.com
+
+# Generate a random password and print it once (add --json for scripts)
+docker compose --env-file .env -f docker-compose.images.yml exec api \
+  node dist/cli/admin.js account password-reset person@example.com --generate
+
+# Read the new password from stdin (no echo, nothing in argv or shell history)
+printf '%s\n' "$NEW_PASSWORD" | docker compose --env-file .env -f docker-compose.images.yml exec -T api \
+  node dist/cli/admin.js account password-reset person@example.com --stdin
+```
+
+Resetting a password revokes the account's active sessions, paired devices, and installed page apps, and records an `auth.password.changed` security and audit event with `by: operator`. On standalone or panel installations that use the secret wrapper, prefix the command with `sh /run/rakazo-secrets/start`.
 
 ## Verification and password recovery email
 
@@ -109,8 +194,33 @@ loopback host. In `NODE_ENV=development`, captured messages are available from
 `http://127.0.0.1:3100/api/dev/emails` with cache disabled; the API logs only delivery
 metadata, never reset tokens. The inbox route is not registered in test, staging, or production.
 
-Set `WELCOME_EMAIL_ENABLED=true` to send each new account one welcome email, with an unsubscribe
-link, after it first signs in. It needs one of the providers above.
+Rakazo can also send product emails, each with an unsubscribe link: a welcome email after a new
+account first signs in, a referral email when billing referrals are on, and, with billing
+configured, mails after a plan starts (a one-time model credit when no model is connected yet,
+import an agent). This repository holds no wording for them, so each one goes out only when you
+supply its copy, and only with one of the providers above.
+
+Copy is a folder with one `<email>.json` file per email (`welcome`, `referral`,
+`model-connection`, `model-credit`, `agent-import`). Each file maps an app language (`en`, `de`,
+`pt-BR`, ...) to that email's strings by key:
+
+```json
+{
+  "en": { "subject": "...", "body": "... {weeks} ..." },
+  "de": { "subject": "...", "body": "... {weeks} ..." }
+}
+```
+
+Every key must be present, and a string must use exactly the `{placeholders}` its key lists in
+`packages/auth/src/email-copy/email-keys.ts`. An email is sent only when its file's English has a
+valid string for every key; a missing or invalid string in another language falls back to that
+English. At startup the API and worker log each email that is off and why.
+
+The app reads the folder from `EMAIL_COPY_DIR` (`/app/email-copy` in the image), so mount yours
+there for both the `api` and `worker` services, or point `EMAIL_COPY_DIR` at it. The worker sends
+the reminders, so give it the same mail settings as the API (the Compose files already do).
+`node packages/auth/scripts/check-email-copy.ts <dir>` checks a folder and fails on anything that
+would leave an email unsent or falling back.
 
 ## Password policy
 
@@ -138,6 +248,8 @@ OIDC_NAME=SSO
 OIDC_SCOPES=openid email profile
 AUTH_PASSWORD_ENABLED=true
 OIDC_ALLOW_SIGNUP_BYPASS=false
+OIDC_EMAIL_VERIFIED_CLAIM=
+OIDC_AUTHORIZATION_PARAMS=
 ```
 
 The issuer must be HTTPS and exactly match the discovery document's issuer. Rakazo loads
@@ -161,11 +273,21 @@ and a native auth browser session. The `rakazo` app scheme is trusted by the aut
 never register a client secret in the mobile app. Mobile stores the resulting session with
 SecureStore, like password sign-in. Native builds need the Expo WebBrowser module.
 
-Provider emails are verified only when `email_verified` is the boolean `true`. False or missing
-claims stay unverified, including on subsequent sign-ins. Sign-in never links accounts by email.
+Provider emails are verified when `email_verified` is the boolean `true` or the string `true`
+in any capitalization. Any other value, including `false` and a missing claim, stays unverified
+on every sign-in, and an unverified claim never changes the account's email. If your provider
+omits `email_verified` and proves the email in a claim of its own, name that claim in
+`OIDC_EMAIL_VERIFIED_CLAIM`; it is read the same way, only when `email_verified` is absent. For
+Microsoft Entra ID, add the optional ID token claims `email` and `xms_edov` under **Token
+configuration** and set `OIDC_EMAIL_VERIFIED_CLAIM=xms_edov`.
+
+Sign-in never links accounts by email, except to claim an account
+[directory provisioning](#directory-provisioning-scim) created.
 If an email belongs to another account, sign in to that existing account and choose **Link SSO**
 in account settings. Linking requires an authenticated session, a verified provider email and
-matching email addresses. The issuer and provider subject identify the linked account thereafter. Changing issuers does
+matching email addresses. With email delivery, an account links SSO only after its email is
+verified. Without it, an unverified account links only from a browser signed in to it, so not
+from the mobile app. The issuer and provider subject identify the linked account thereafter. Changing issuers does
 not reuse an old identity. Old-issuer links remain stored but do not count as linked to the
 current provider, so **Link SSO** becomes available again. Link the new identity from the
 existing signed-in account; authenticated-session, verified-email and matching-email checks
@@ -198,13 +320,162 @@ returns a temporary error, and background retries recover without restarting. Di
 on first use, refreshed in the background, and failures back off up to one minute. Availability
 reflects discovery, not a guarantee that the provider's token endpoint is currently reachable.
 
+### Sign-in hints
+
+`OIDC_AUTHORIZATION_PARAMS` adds default parameters to every request that sends someone to the
+provider, written as `name=value` pairs joined with `&`. Values are form-encoded: write `&`, `=`
+and `+` as `%26`, `%3D` and `%2B`, since a bare `+` is read as a space. Use it for the hints a
+provider offers to skip its account or organization picker:
+
+| Provider           | Setting                      | Effect                                                                                                         |
+| ------------------ | ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Microsoft Entra ID | `domain_hint=example.com`    | Goes straight to your organization's sign-in, including a federated identity provider if your domain uses one. |
+| Google Workspace   | `hd=example.com`             | Offers only accounts in that domain.                                                                           |
+| Keycloak           | `kc_idp_hint=<alias>`        | Skips the Keycloak login page for the linked identity provider with that alias.                                |
+| Okta               | `idp=<identity provider id>` | Sends people to that identity provider.                                                                        |
+| Any                | `prompt=select_account`      | Asks which account to use, even when only one is signed in.                                                    |
+
+Several can be combined, for example `domain_hint=example.com&prompt=select_account`; a name
+may appear only once. The provider decides whether to honor a hint (an Entra tenant can be set to
+ignore `domain_hint`, for example), so check the sign-in once after setting one. A sign-in request
+that sends its own value for a parameter overrides the default here. The parameters apply to web, desktop and mobile sign-in and to linking, because the API builds the
+request. The API refuses to start if they name a parameter the sign-in flow sets itself
+(`client_id`, `redirect_uri`, `response_type`, `response_mode`, `scope`, `state`, `nonce`,
+`code_challenge`, `code_challenge_method`, `request` or `request_uri`). The explicit
+reauthentication above still sends `prompt=login` and `max_age=0`, whatever is set here. Hints only
+shorten the provider's screens: who may sign in is still decided by the provider and this
+deployment's signup rules.
+
 Account deletion keeps the existing password confirmation for password users. Users without a
-password may delete after explicit provider reauthentication within five minutes; **Sign in again** starts a fresh
+password may delete after explicit organization SSO reauthentication within five minutes; **Sign in again** starts a fresh
 provider round-trip bound to the signed-in account. Choosing a different identity cannot confirm
 deletion or create another account in that flow. A stale or borrowed session alone cannot authorize deletion. With transactional
 email configured, **Send deletion code** sends a single-use code to the account email, valid for ten
 minutes. Enter it in account settings to confirm deletion. Email-code requests are rate-limited;
 invalid, expired or wrong-account codes fail. No password needs to be created for deletion.
+
+## Google and Apple sign-in
+
+Google and Apple sign-in are off until you set their credentials on the API. With nothing set,
+sign-in stays email and password (and any OpenID Connect provider you already configured). Each
+provider turns on only when its own values are complete. Email and password stay available next
+to the buttons.
+
+```env
+GOOGLE_CLIENT_ID=replace-with-client-id
+GOOGLE_CLIENT_SECRET=replace-with-client-secret
+
+APPLE_CLIENT_ID=replace-with-services-id
+APPLE_TEAM_ID=replace-with-team-id
+APPLE_KEY_ID=replace-with-key-id
+APPLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nreplace-with-key\n-----END PRIVATE KEY-----"
+```
+
+Leave a pair empty to keep that provider off. `APPLE_PRIVATE_KEY` is the contents of the Sign in
+with Apple `.p8` file. A line break in the env value can be a real newline or the two characters
+`\n`. To mount the file instead, set `APPLE_PRIVATE_KEY_FILE` to its path and leave
+`APPLE_PRIVATE_KEY` empty. Set one of them, not both. In every Compose variant, this path is
+inside the API container: add an override for the `api` service with a read-only bind mount,
+for example `./secrets/apple.p8:/run/secrets/apple.p8:ro`, and set
+`APPLE_PRIVATE_KEY_FILE=/run/secrets/apple.p8`. The base Compose files do not mount host keys.
+
+The API signs Apple's client secret itself (ES256, from the key, team id, and key id), caches
+it, and signs a new one before it expires. Apple refuses a secret dated more than six months
+ahead, so there is nothing to rotate by hand and no client-secret JWT to paste in.
+
+Register these redirect URIs, using your public `BETTER_AUTH_URL` origin:
+
+```text
+https://app.example.com/api/auth/callback/google
+https://app.example.com/api/auth/callback/apple
+```
+
+For Google, create a web OAuth client and add that redirect URI. For Apple, create a Services ID
+(that value is `APPLE_CLIENT_ID`), enable Sign in with Apple on it, and return to the same
+redirect URI. The key is created under Keys with Sign in with Apple enabled; its id is
+`APPLE_KEY_ID`, and the team id is on the account page. Download the `.p8` once and store it
+with the API's other secrets.
+
+Web, desktop, and mobile use browser OAuth with the same callback URLs. iOS renders the native
+Apple button when available; it starts browser authorization rather than acquiring a bare identity
+token. Native token submission is not supported: the browser flow binds authorization to one-use
+server state and a nonce. The App Store requires an Apple option on a build that offers Google.
+
+Existing accounts connect Google, Apple, or generic OpenID Connect through authenticated
+linking in account settings. Matching provider and account emails do not implicitly link them:
+historical provider verification does not prove current control of a mailbox hosted elsewhere.
+The exception is a mailbox the provider hosts (Gmail or the signed-in Workspace domain for Google,
+Apple's own mailboxes and relay addresses for Apple): signing in there joins an existing account
+with the same address once that account's email is verified.
+
+Linking requires the provider's verified email to match the verified Rakazo email. A different
+provider address, including Apple's Hide My Email relay address, cannot be linked to that account.
+
+Signup through Google or Apple follows the same closed registration and allowlist as email
+signup. The provider email must be verified before any social account is created. Google verification
+counts only for Gmail or a matching verified Workspace domain. Apple verification counts only for
+Apple-managed mailboxes and relay addresses. Other provider mailboxes cannot
+create an account through social signup; verify an account through email and link it in settings.
+
+Google and Apple sign-in and linking do not confirm sensitive actions. Their browser sessions
+may be cached; an account chooser, consent screen, or nonce does not prove fresh authentication.
+Use a password, an emailed confirmation code, or organization OIDC with verified fresh `auth_time`.
+Social-only accounts on servers without a supported confirmation method or email delivery cannot
+self-confirm sensitive actions, including account deletion. The operator must configure a supported
+method; the interface hides unavailable confirmation options.
+
+## Directory provisioning (SCIM)
+
+Your identity provider can add people to Rakazo and remove them over SCIM 2.0. Generate a token
+(`openssl rand -hex 32`) and set it on the API:
+
+```env
+SCIM_BEARER_TOKEN=<your generated token>
+```
+
+In the identity provider, set the SCIM base URL to `https://app.example.com/api/auth/scim/v2`
+(your `BETTER_AUTH_URL` origin) and the bearer token to that value. The token manages users only;
+group requests are refused. Rotating it means changing the value and restarting the API.
+
+- **Adding a person** creates an account with their email, unverified, and no password. It
+  joins Rakazo even while signup is closed or the allowlist would refuse it, so
+  `SIGNUPS_ENABLED=false` with SCIM admits exactly the people the directory assigns. They sign in
+  through [SSO](#openid-connect-sso) (the first SSO sign-in with the same verified email claims the
+  account) or with an emailed sign-in code.
+- **A person who already has an account** keeps it: the directory takes it over by email without
+  changing its name, email or logins, and can then turn it off. Only an account whose email was
+  verified is taken over. Anyone could have signed up first with an address nobody proved, so
+  the directory gets a conflict for it, as it does when two accounts' emails differ only by case;
+  the operator decides what to do with those accounts.
+- **Turning a person off** (`active: false`) or **deleting** them deactivates the account at once.
+  It ends every sign-in and paired computer, removes notification registrations, cancels runs
+  they started, skips their routines, and refuses any new sign-in, run, webhook delivery or
+  message from their linked chat apps. Their bots, chats, memory, files and connections stay.
+  They also leave every shared space someone else invited them into, as if removed: what they
+  made there passes to that space's owner, and their routines there are paused. Spaces they own
+  stay theirs.
+  Turning them back on restores sign-in and their own spaces, and routines there resume from
+  their next scheduled time. Shared spaces they left need a new invite.
+- **Adding a deleted person again** with the same external id finds their existing account.
+
+Without an identity provider, the operator can do the same from the API container:
+
+```bash
+docker compose --env-file .env -f docker-compose.images.yml exec api \
+  node dist/cli/account-status.js deactivate person@example.com   # or reactivate
+```
+
+While `SCIM_BEARER_TOKEN` is set, it leaves accounts the identity provider manages to the
+provider: it will not turn off one the provider has on, or turn back on one the provider turned
+off or deleted. Once the token is removed, it changes any account. The same command
+finishes a deactivation whose cleanup failed. Sign-in and runs are refused as soon as the account
+is off, and the API logs `directory.account_change.unfinished` with the account id if ending its
+sessions, computers or runs did not complete.
+
+Deactivation and reactivation are recorded as `auth.account.deactivated` and
+`auth.account.reactivated` [security events](./self-host-observability.md#security-events) and in
+each of the person's organizations' [audit log](./self-host-audit-log.md). The directory never
+deletes an account or its content.
 
 ## Passkeys
 
@@ -218,7 +489,7 @@ associated with (`app.rakazo.com`), so it hides passkeys for other servers.
 Native apps can use a domain's passkeys only when the domain vouches for them and the app was
 built for that domain. The iOS app's associated domain comes from `EXPO_PUBLIC_API_URL` at build
 time. A macOS desktop build takes it from `RAKAZO_PASSKEY_RP_ID` (default `app.rakazo.com`): set
-it to the same domain for `pnpm build` and for `scripts/passkey-entitlements.ts`, then package with
+it to the same domain for `pnpm build` and for `apps/desktop/scripts/passkey-entitlements.ts`, then package with
 electron-builder's `-c.mac.entitlements` set to that script's output and `-c.mac.provisioningProfile`
 set to a profile for your App ID with the Associated Domains capability, as the release workflow
 does. Without both, macOS ignores the association and the app hides passkeys. When Apple's CDN

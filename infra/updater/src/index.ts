@@ -1,12 +1,10 @@
-import type { ExecFileException } from "node:child_process";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access, lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import type { ServerUpdateRun } from "@rakazo/contracts";
-import type { ComposeUpdateStep } from "@rakazo/core";
+import type { ComposeUpdateStep, UpdateRequest } from "@rakazo/core";
 import {
   chooseUpdateStrategy,
   commitImageTag,
@@ -18,11 +16,12 @@ import {
   gitStatusArgv,
   gitUntrackedFilesArgv,
   gitWorktreeContentDiffArgv,
-  hasValidBearerToken,
   IMAGE_TAG_ENV,
   imageRef,
   isGitCommit,
   normalizeUpdateBranch,
+  OFFICIAL_REPO_URL,
+  OFFICIAL_SERVER_IMAGE,
   PREVIOUS_IMAGE_TAG_ENV,
   parseGitNameOnly,
   parseGitStatusPorcelain,
@@ -34,19 +33,40 @@ import {
   upsertEnvAssignments,
   validateUpdateRequest,
 } from "@rakazo/core";
+import { hasValidBearerToken } from "@rakazo/core/node/secrets-guard";
 import type { Logger } from "@rakazo/logging";
-import { SERVICE_NAMES } from "@rakazo/logging";
+import { bestEffort, SERVICE_NAMES } from "@rakazo/logging";
 import { createRootLogger } from "@rakazo/logging/axiom";
 import { requestLogging } from "@rakazo/logging/hono";
 import type { Context } from "hono";
 import { Hono } from "hono";
+import type { CommandResult, UpdaterCommandRunner } from "./host-command.js";
+import { commandEnvironment, runHostCommand } from "./host-command.js";
+import type { ComputerTagChange } from "./runtime-state.js";
+import {
+  COMPUTER_TAG_ENV,
+  cacheComputerImage,
+  cacheRuntimeBaseline,
+  PREVIOUS_COMPUTER_TAG_ENV,
+  pruneUpdateImages,
+  readManualComputer,
+  readRollbackComputer,
+  readScheduledComputer,
+  readScheduledRuntime,
+} from "./runtime-state.js";
+import { applyStableUpdate, startUpdateSchedule } from "./schedule.js";
+
+export { applyStableUpdate } from "./schedule.js";
+export { type CommandResult, commandEnvironment, runHostCommand, type UpdaterCommandRunner };
+
 import type { UpdaterConfig } from "./updater-logic.js";
 import {
   missingSecretAssignments,
   readTagState,
   resolveUpdaterConfig,
-  truncateOutput,
+  scheduledImageEnvironment,
   UpdateRefused,
+  upToDateRecord,
 } from "./updater-logic.js";
 
 const STEP_TIMEOUT_MS: Record<string, number> = {
@@ -55,134 +75,12 @@ const STEP_TIMEOUT_MS: Record<string, number> = {
   checkout: 60_000,
   merge: 60_000,
   pull: 600_000,
-  recreate: 1_800_000,
-  recover: 1_800_000,
+  // A recreate can build, wait up to the worker's 50-minute stop_grace_period for its running
+  // jobs, and then wait for the new services to become healthy.
+  recreate: 5_400_000,
+  recover: 5_400_000,
 };
 const DEFAULT_TIMEOUT_MS = 120_000;
-
-export interface CommandResult {
-  ok: boolean;
-  exitCode: number | null;
-  /** Complete machine-readable stdout, bounded by the child process maxBuffer. */
-  stdout: string;
-  /** Truncated stdout/stderr for diagnostics and update step logs. */
-  output: string;
-}
-
-export type UpdaterCommandRunner = (
-  command: string,
-  args: string[],
-  options: { cwd: string; timeoutMs: number; env?: Record<string, string> },
-) => Promise<CommandResult>;
-
-const PASSTHROUGH_ENV = [
-  "PATH",
-  "HOME",
-  "LANG",
-  "LC_ALL",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "no_proxy",
-  "SSL_CERT_FILE",
-  "SSL_CERT_DIR",
-  "DOCKER_HOST",
-  "DOCKER_CONFIG",
-  "DOCKER_TLS_VERIFY",
-  "DOCKER_CERT_PATH",
-] as const;
-
-/** Child processes get connectivity and Docker settings, never the application's secret-filled env. */
-export function commandEnvironment(
-  source: NodeJS.ProcessEnv,
-  overrides: Readonly<Record<string, string>> = {},
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const key of PASSTHROUGH_ENV) {
-    const value = source[key];
-    if (value !== undefined) env[key] = value;
-  }
-  // Root against a checkout the deploy user owns makes git exit 128 with "detected dubious
-  // ownership". It is declared here, not in Compose, because this allowlist drops the service
-  // environment; it is applied after `overrides` so a caller cannot widen it.
-  const deployDir = source.RAKAZO_DEPLOY_DIR?.trim();
-  const gitOwnership =
-    deployDir === undefined || deployDir === ""
-      ? {}
-      : {
-          GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: "safe.directory",
-          GIT_CONFIG_VALUE_0: deployDir,
-        };
-  return {
-    ...env,
-    ...overrides,
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_ASKPASS: "true",
-    CI: "1",
-    ...gitOwnership,
-  };
-}
-
-function directArguments(args: readonly string[]): string[] | undefined {
-  if (!Array.isArray(args)) return undefined;
-  if (args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) return undefined;
-  return [...args];
-}
-
-/**
- * git and docker only, each as argv with `shell: false`. A repository URL or a branch reaches
- * git as one argument and reaches Compose not at all, so there is no string a caller can craft
- * that becomes part of a command line, a build argument, or a service definition.
- */
-export const runHostCommand: UpdaterCommandRunner = (command, args, options) => {
-  const argv = directArguments(args);
-  if ((command !== "git" && command !== "docker") || !argv) {
-    return Promise.resolve({
-      ok: false,
-      exitCode: null,
-      stdout: "",
-      output: "Refusing to run an unexpected program.",
-    });
-  }
-  return new Promise((resolve) => {
-    const execOptions = {
-      cwd: options.cwd,
-      timeout: options.timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
-      windowsHide: true,
-      shell: false as const,
-      env: commandEnvironment(process.env, options.env),
-    };
-    const done = (
-      error: ExecFileException | null,
-      stdout: string | Buffer,
-      stderr: string | Buffer,
-    ) => {
-      const output = truncateOutput(`${stdout}${stderr}`);
-      if (!error) {
-        resolve({ ok: true, exitCode: 0, stdout: String(stdout), output });
-        return;
-      }
-      const exitCode = typeof error.code === "number" ? error.code : null;
-      const timedOut = Boolean(error.killed);
-      const signal = error.signal ? String(error.signal) : "killed";
-      const reason = timedOut
-        ? `Timed out after ${options.timeoutMs}ms (${signal}).`
-        : error.message;
-      resolve({
-        ok: false,
-        exitCode,
-        stdout: String(stdout),
-        output: output ? `${output}\n${reason}` : reason,
-      });
-    };
-    if (command === "git") execFile("git", argv, execOptions, done);
-    else execFile("docker", argv, execOptions, done);
-  });
-};
 
 export function createUpdaterApp(
   config: UpdaterConfig,
@@ -198,6 +96,7 @@ export function createUpdaterApp(
     services: config.updateServices,
   };
   let running = false;
+  let activeRun: Promise<unknown> | null = null;
   let planInFlight: Promise<unknown> | null = null;
   /** Survives API recreate so Settings can confirm apply after the proxy drops. */
   let lastRun: ServerUpdateRun | null = null;
@@ -226,6 +125,9 @@ export function createUpdaterApp(
         imageRef: imageRef(config.image, tags.currentTag),
         running,
         lastRun,
+        capabilities: { mainChannel: true, asyncApply: true },
+        autoUpdateIntervalHours: config.autoUpdateIntervalMs / 3_600_000,
+        autoUpdateDisabledReason: config.autoUpdateDisabledReason,
         ...tags,
         checkout,
       });
@@ -239,7 +141,8 @@ export function createUpdaterApp(
       if (planInFlight !== null) throw new UpdateRefused("A plan is already running.");
       const request = parseRequest(await body(c.req.raw));
       const work = (async () => {
-        const tags = readTagState(await readEnvFile());
+        const envContents = await readEnvFile();
+        const tags = readTagState(envContents);
         const decision = chooseUpdateStrategy(request);
         const checkout = await readCheckout();
         if (decision.strategy === "build") {
@@ -252,6 +155,21 @@ export function createUpdaterApp(
             targetTag: null as string | null,
             targetCommit,
             upToDate: upToDateForBuild(tags.currentTag, checkout.commit, targetCommit),
+            checkout,
+          };
+        }
+        if (request.channel === "main") {
+          const commit = await resolveRemoteHead(request);
+          const imageTag = commitImageTag(commit);
+          const computer = await readManualComputer(config, envContents, imageTag, run);
+          return {
+            strategy: decision.strategy,
+            reason: `${decision.reason} Latest ${request.branch} build: ${commit.slice(0, 7)}.`,
+            currentTag: tags.currentTag,
+            previousTag: tags.previousTag,
+            targetTag: imageTag,
+            targetCommit: commit,
+            upToDate: imageTag === tags.currentTag && (computer?.current ?? true),
             checkout,
           };
         }
@@ -279,6 +197,38 @@ export function createUpdaterApp(
   app.post("/apply", async (c) => {
     try {
       const request = parseRequest(await body(c.req.raw));
+      if (c.req.query("async") === "1") {
+        if (running) throw new UpdateRefused("An update is already running.");
+        running = true;
+        const job = apply(request)
+          .catch((error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            options.logger?.error("background update failed", { error: message });
+            const now = new Date().toISOString();
+            rememberRun({
+              startedAt: now,
+              finishedAt: now,
+              ok: false,
+              fromCommit: null,
+              toCommit: null,
+              fromTag: null,
+              toTag: null,
+              strategy: null,
+              repoUrl: request.repoUrl,
+              branch: request.branch,
+              restart: "not-required",
+              restartAdvice: message,
+              error: message,
+              steps: [],
+            });
+          })
+          .finally(() => {
+            running = false;
+            if (activeRun === job) activeRun = null;
+          });
+        activeRun = job;
+        return c.json({ started: true }, 202);
+      }
       return c.json(await withRunLock(() => apply(request)));
     } catch (error) {
       return refusal(c, error);
@@ -293,7 +243,24 @@ export function createUpdaterApp(
     }
   });
 
-  return app;
+  return Object.assign(app, {
+    waitForActiveRun: async () => {
+      await activeRun;
+    },
+    // In-process entry point: scheduled work cannot weaken its safeguards or choose a fork.
+    applyScheduledUpdate: () =>
+      withRunLock(async () => {
+        if (config.autoUpdateDisabledReason)
+          throw new UpdateRefused(config.autoUpdateDisabledReason);
+        if (config.image !== OFFICIAL_SERVER_IMAGE) {
+          throw new UpdateRefused("Scheduled updates require the official stable release image.");
+        }
+        return apply(
+          { repoUrl: OFFICIAL_REPO_URL, branch: "main", official: true, channel: "stable" },
+          true,
+        );
+      }),
+  });
 
   async function body(request: Request): Promise<unknown> {
     try {
@@ -305,7 +272,7 @@ export function createUpdaterApp(
 
   /** The sidecar is its own trust boundary: it re-validates rather than trusting the API's checks. */
   function parseRequest(input: unknown) {
-    const source = (input ?? {}) as { repoUrl?: unknown; branch?: unknown };
+    const source = (input ?? {}) as { repoUrl?: unknown; branch?: unknown; channel?: unknown };
     const result = validateUpdateRequest(source);
     if ("error" in result) throw new UpdateRefused(result.error);
     return result.request;
@@ -439,13 +406,15 @@ export function createUpdaterApp(
     if (!listed.ok) {
       throw new UpdateRefused(`Could not read releases from ${repoUrl}: ${listed.output}`);
     }
-    const release = selectLatestRelease(parseLsRemoteReleases(listed.stdout));
+    const releases = parseLsRemoteReleases(listed.stdout);
+    const release = selectLatestRelease(releases);
     if (release === null) {
       throw new UpdateRefused(
         `${repoUrl} has no published release tags, so there is no image to pull.`,
       );
     }
     return {
+      releases,
       releaseTag: release.tag,
       commit: release.commit,
       imageTag: commitImageTag(release.commit),
@@ -454,15 +423,17 @@ export function createUpdaterApp(
 
   /** The branch head on the remote, read without fetching, so a plan does not mutate the checkout. */
   async function resolveRemoteHead(request: { repoUrl: string; branch: string }) {
-    const listed = await run(
-      "git",
-      ["ls-remote", "--heads", "--", request.repoUrl, request.branch],
-      { cwd: config.deployDir, timeoutMs: STEP_TIMEOUT_MS.fetch ?? DEFAULT_TIMEOUT_MS },
-    );
+    const ref = `refs/heads/${request.branch}`;
+    const listed = await run("git", ["ls-remote", "--heads", "--", request.repoUrl, ref], {
+      cwd: config.deployDir,
+      timeoutMs: STEP_TIMEOUT_MS.fetch ?? DEFAULT_TIMEOUT_MS,
+    });
     if (!listed.ok) {
       throw new UpdateRefused(`Could not read ${request.branch} from ${request.repoUrl}.`);
     }
-    const commit = listed.stdout.trim().split(/\s/)[0] ?? "";
+    // ls-remote matches a pattern against the tail of each ref, so `main` also lists `feature/main`.
+    const line = listed.stdout.split("\n").find((entry) => entry.trim().split(/\s+/)[1] === ref);
+    const commit = line?.trim().split(/\s+/)[0] ?? "";
     if (!isGitCommit(commit)) {
       throw new UpdateRefused(`${request.repoUrl} has no branch called ${request.branch}.`);
     }
@@ -479,10 +450,16 @@ export function createUpdaterApp(
     return currentTag === forkImageTag(commit);
   }
 
-  async function apply(request: { repoUrl: string; branch: string; official: boolean }) {
+  async function apply(request: UpdateRequest, scheduled = false) {
     const decision = chooseUpdateStrategy(request);
-    const tags = readTagState(await readEnvFile());
+    const envContents = await readEnvFile();
+    const imageEnvironment = scheduled ? scheduledImageEnvironment(config, envContents) : undefined;
+    const tags = readTagState(envContents);
     const checkout = await readCheckout();
+    let recoveryAllowed = true;
+    let fromCommit = checkout.commit;
+    let computerTags: ComputerTagChange | undefined;
+    let computerCurrent = true;
 
     if (decision.strategy === "build") {
       if (!checkout.present) {
@@ -511,11 +488,58 @@ export function createUpdaterApp(
     let targetCommit: string | null = null;
     let releaseTag: string | null = null;
     if (decision.strategy === "pull") {
-      const target = await resolveRelease(request.repoUrl);
-      targetTag = target.imageTag;
-      targetCommit = target.commit;
-      releaseTag = target.releaseTag;
-      if (targetTag === tags.currentTag) {
+      if (!scheduled && request.channel === "main") {
+        const commit = await resolveRemoteHead(request);
+        const imageTag = commitImageTag(commit);
+        const computer = await readManualComputer(config, envContents, imageTag, run);
+        computerTags = computer?.tags;
+        computerCurrent = computer?.current ?? true;
+        recoveryAllowed = computer?.uniform ?? true;
+        targetTag = imageTag;
+        targetCommit = commit;
+        releaseTag = null;
+      } else {
+        const target = await resolveRelease(request.repoUrl);
+        if (scheduled) {
+          const runtime = await readScheduledRuntime(config, target.releases, run);
+          const computer = await readScheduledComputer(
+            config,
+            runtime,
+            envContents,
+            target.imageTag,
+            run,
+          );
+          await cacheRuntimeBaseline(config, runtime, run);
+          recoveryAllowed =
+            runtime.uniform &&
+            runtime.baseline.tag !== target.imageTag &&
+            (computer?.uniform ?? true);
+          computerTags = computer?.tags;
+          const current =
+            runtime.uniform &&
+            runtime.services.every((service) => service.commit === target.commit);
+          if (current && (computer?.current ?? true)) {
+            const pins: Record<string, string> = {};
+            if (tags.currentTag !== target.imageTag) pins[IMAGE_TAG_ENV] = target.imageTag;
+            if (computer && computer.envTag !== target.imageTag)
+              pins[COMPUTER_TAG_ENV] = target.imageTag;
+            if (Object.keys(pins).length > 0) await writeEnvAssignments(pins);
+            return rememberRun(upToDateRecord(request, target.imageTag, "pull", target.commit));
+          }
+          // Recovery pins must describe the observed runtime rather than a stale environment file.
+          tags.currentTag = runtime.baseline.tag;
+          fromCommit = runtime.baseline.commit;
+        } else {
+          const computer = await readManualComputer(config, envContents, target.imageTag, run);
+          computerTags = computer?.tags;
+          computerCurrent = computer?.current ?? true;
+          recoveryAllowed = computer?.uniform ?? true;
+        }
+        targetTag = target.imageTag;
+        targetCommit = target.commit;
+        releaseTag = target.releaseTag;
+      }
+      if (!scheduled && targetTag === tags.currentTag && computerCurrent) {
         return rememberRun(upToDateRecord(request, targetTag, "pull", targetCommit));
       }
     } else {
@@ -541,11 +565,14 @@ export function createUpdaterApp(
     return rememberRun(
       await execute({
         request,
+        recoveryAllowed,
+        imageEnvironment,
+        computerTags,
         strategy: decision.strategy,
         fromTag: tags.currentTag,
         originalPreviousTag: tags.previousTag,
         toTag: targetTag,
-        fromCommit: checkout.commit,
+        fromCommit,
         fromBranch: checkout.branch,
         toCommit: targetCommit,
         restoreRemoteUrl:
@@ -564,7 +591,9 @@ export function createUpdaterApp(
   }
 
   async function rollback(): Promise<ServerUpdateRun> {
-    const tags = readTagState(await readEnvFile());
+    const env = await readEnvFile();
+    const tags = readTagState(env);
+    const computerTags = await readRollbackComputer(config, env, run);
     const decision = rollbackTarget(tags);
     if ("error" in decision) throw new UpdateRefused(decision.error);
     const checkout = await readCheckout();
@@ -575,6 +604,8 @@ export function createUpdaterApp(
     return rememberRun(
       await execute({
         request: { repoUrl: "", branch: "" },
+        recoveryAllowed: computerTags?.sourceAvailable !== false,
+        computerTags,
         strategy: "pull",
         fromTag: tags.currentTag,
         originalPreviousTag: tags.previousTag,
@@ -601,6 +632,9 @@ export function createUpdaterApp(
   async function execute(input: {
     request: { repoUrl: string; branch: string };
     strategy: "pull" | "build";
+    recoveryAllowed?: boolean;
+    imageEnvironment?: Record<string, string>;
+    computerTags?: ComputerTagChange;
     fromTag: string;
     originalPreviousTag: string | null;
     toTag: string | null;
@@ -611,6 +645,18 @@ export function createUpdaterApp(
     steps: ComposeUpdateStep[];
     restartAdvice: string;
   }): Promise<ServerUpdateRun> {
+    const preserveComputerHistory =
+      input.computerTags?.sourceAvailable === false ||
+      (input.computerTags?.fromTag === input.computerTags?.toTag && input.fromTag === input.toTag);
+    let cachedComputerTag = input.computerTags?.fromTag ?? "";
+    if (input.computerTags && !preserveComputerHistory) {
+      cachedComputerTag = await cacheComputerImage(
+        config,
+        upsertEnvAssignments(await readEnvFile(), input.imageEnvironment ?? {}),
+        input.computerTags.fromTag,
+        run,
+      );
+    }
     const record: ServerUpdateRun = {
       startedAt: new Date().toISOString(),
       finishedAt: null,
@@ -630,6 +676,12 @@ export function createUpdaterApp(
     const revertAssignments = {
       [IMAGE_TAG_ENV]: input.fromTag,
       [PREVIOUS_IMAGE_TAG_ENV]: input.originalPreviousTag ?? input.fromTag,
+      ...(input.computerTags
+        ? {
+            [COMPUTER_TAG_ENV]: input.computerTags.restoreTag ?? input.computerTags.fromTag,
+            [PREVIOUS_COMPUTER_TAG_ENV]: input.computerTags.previousTag ?? "",
+          }
+        : {}),
     };
     // A failed Git command can still change files. Restore once before Compose recovery, or in
     // finally for failures that never reached Compose.
@@ -681,14 +733,29 @@ export function createUpdaterApp(
         await writeEnvAssignments({
           ...missingSecretAssignments(await readEnvFile()),
           [IMAGE_TAG_ENV]: toTag,
-          [PREVIOUS_IMAGE_TAG_ENV]: input.fromTag,
+          [PREVIOUS_IMAGE_TAG_ENV]:
+            input.fromTag === toTag || input.computerTags?.sourceAvailable === false
+              ? (input.originalPreviousTag ?? input.fromTag)
+              : input.fromTag,
+          ...(input.computerTags
+            ? {
+                [COMPUTER_TAG_ENV]: input.computerTags.toTag,
+                [PREVIOUS_COMPUTER_TAG_ENV]: preserveComputerHistory
+                  ? (input.computerTags.previousTag ?? "")
+                  : cachedComputerTag,
+              }
+            : {}),
         });
       } catch {
         record.error = "Could not persist the target image tag in the deployment environment.";
         record.restartAdvice = `${record.error} Nothing was recreated.`;
         return record;
       }
-      const composeEnv: Record<string, string> = { [IMAGE_TAG_ENV]: toTag };
+      const composeEnv: Record<string, string> = {
+        ...input.imageEnvironment,
+        [IMAGE_TAG_ENV]: toTag,
+        ...(input.computerTags ? { [COMPUTER_TAG_ENV]: input.computerTags.toTag } : {}),
+      };
       if (record.toCommit !== null) composeEnv.GIT_SHA = record.toCommit;
 
       for (const step of composeSteps) {
@@ -701,7 +768,10 @@ export function createUpdaterApp(
             () => true,
             () => false,
           );
-          if (step.id === "recreate") {
+          if (step.id === "recreate" && input.recoveryAllowed === false) {
+            record.restart = "manual";
+            record.restartAdvice = `${primaryError} Reconciliation failed without a distinct, uniform previous release to restore. The failed target was not retried as recovery. Manual intervention is required${envRestored ? "" : "; environment pins also need repair"}.`;
+          } else if (step.id === "recreate") {
             const previous = composeUpArgv(composeTarget);
             const recovered =
               checkoutRestored &&
@@ -713,7 +783,11 @@ export function createUpdaterApp(
                   command: previous.command,
                   args: previous.args,
                 },
-                { [IMAGE_TAG_ENV]: input.fromTag },
+                {
+                  ...input.imageEnvironment,
+                  [IMAGE_TAG_ENV]: input.fromTag,
+                  ...(input.computerTags ? { [COMPUTER_TAG_ENV]: cachedComputerTag } : {}),
+                },
                 false,
               ));
             record.restart = recovered ? "not-required" : "manual";
@@ -729,6 +803,12 @@ export function createUpdaterApp(
       }
       record.ok = true;
       record.restart = "recreated";
+      await bestEffort(
+        "prune obsolete update images",
+        readEnvFile().then((env) =>
+          pruneUpdateImages(config, upsertEnvAssignments(env, input.imageEnvironment ?? {}), run),
+        ),
+      );
       return record;
     } finally {
       if (!record.ok && checkoutNeedsRestore && !(await restoreCheckout())) {
@@ -775,37 +855,13 @@ export function createUpdaterApp(
     if (!result.ok && setError) record.error = `${step.label} failed.`;
     return result.ok;
   }
-
-  function upToDateRecord(
-    request: { repoUrl: string; branch: string },
-    tag: string,
-    strategy: "pull" | "build",
-    commit: string | null,
-  ): ServerUpdateRun {
-    const now = new Date().toISOString();
-    return {
-      startedAt: now,
-      finishedAt: now,
-      ok: true,
-      fromCommit: commit,
-      toCommit: commit,
-      fromTag: tag,
-      toTag: tag,
-      strategy,
-      repoUrl: request.repoUrl,
-      branch: request.branch,
-      restart: "not-required",
-      restartAdvice: `Already running ${tag}; nothing was changed.`,
-      error: null,
-      steps: [],
-    };
-  }
 }
 
-function startUpdater() {
-  const logger = createRootLogger(SERVICE_NAMES.updater);
+async function startUpdater() {
+  const logger = await createRootLogger(SERVICE_NAMES.updater);
   const config = resolveUpdaterConfig(process.env);
   const app = createUpdaterApp(config, { logger });
+  if (config.autoUpdateDisabledReason) logger.warn(config.autoUpdateDisabledReason);
   const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port }, () => {
     logger.info("updater listening", {
       "http.host": config.host,
@@ -813,10 +869,20 @@ function startUpdater() {
       "updater.deploy_dir": config.deployDir,
     });
   });
+  const stopSchedule = startUpdateSchedule(
+    config.autoUpdateIntervalMs,
+    async () => {
+      await applyStableUpdate(app);
+      logger.info("scheduled stable update check completed");
+    },
+    (error) => logger.error("scheduled stable update failed", { error }),
+  );
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    await stopSchedule();
+    await app.waitForActiveRun();
     await closeListeningServer(server);
     await logger.flush({ timeoutMs: 2_000 });
     process.exit(0);
@@ -851,5 +917,6 @@ export function restoreCheckoutArgv(fromBranch: string | null, fromCommit: strin
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
-  startUpdater();
+  // A rejected startup keeps Node's default: the error is printed and the process exits.
+  void startUpdater();
 }

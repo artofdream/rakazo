@@ -1,253 +1,255 @@
+import { ph } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
 import type { Bot, BotAvatarSet, ComputerMode, ThinkingLevel } from "@rakazo/contracts";
 import {
-  BOT_AVATAR_SHAPE_COUNT,
-  BOT_COLORS,
   BOT_DESCRIPTION_MAX_LENGTH,
   BOT_INSTRUCTIONS_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
+  hasLab,
+  memberLimits,
   resolveBotAvatarSet,
 } from "@rakazo/contracts";
 import {
-  credentialForModel,
+  botLookState,
+  botModelKey,
+  botModelState,
+  DEFAULT_BOT_AVATAR_COLOR,
   MODEL_SEARCH_THRESHOLD,
-  modelOptionKey,
-  parseModelOptionKey,
-  resolveSelectableModelId,
 } from "@rakazo/core";
-import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { localizeModelEntry } from "@rakazo/i18n/model-provider";
+import { thinkingLevelLabel } from "@rakazo/i18n/thinking-level";
+import { typeScale } from "@rakazo/ui-tokens";
+import type { NativeStackNavigationProp } from "expo-router";
+import { Stack, useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import type { Voice } from "expo-speech";
-import type { ReactNode } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Dispatch, SetStateAction } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import type { ScrollViewInstance } from "react-native";
 import { Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, View } from "react-native";
-import { BotAvatar } from "../components/bot-avatar";
-import { BotContextCards } from "../components/bot-context-cards";
-import { ComputerModePicker } from "../components/computer-mode-picker";
-import { glassHeaderOptions } from "../components/glass-title";
-import { GrowingTextInput } from "../components/growing-text-input";
-import type { MenuPickerChoice } from "../components/menu-picker";
-import { MenuPicker, MenuPickerMenu } from "../components/menu-picker";
-import { NativeActionButton } from "../components/native-action-button";
-import { NativeSwitch } from "../components/native-switch";
-import { NativeSymbol } from "../components/native-symbol";
-import { ProfileEditDialog } from "../components/profile-edit-dialog";
-import { Chevron } from "../components/row-accessories";
-import type { MobileMe, MobileModel, MobileModelCredential } from "../lib/api";
-import { rpc } from "../lib/api";
+import { BotAvatar } from "../components/bots/bot-avatar";
+import { BotContextCards } from "../components/bots/bot-context-cards";
+import { BotLookPicker } from "../components/bots/bot-look-picker";
+import { MemorySuggestions } from "../components/bots/memory-suggestions";
+import { ProfileEditDialog } from "../components/bots/profile-edit-dialog";
+import { useComputerHomeVersionRows } from "../components/computers/computer-home-versions";
+import { useComputerMaintenanceRows } from "../components/computers/computer-maintenance-actions";
+import { glassHeaderOptions } from "../components/native/glass-title";
+import { NativeActionButton } from "../components/native/native-action-button";
+import { NativeSymbol } from "../components/native/native-symbol";
 import {
-  avatarColor,
-  avatarShape,
-  isAvatarPhoto,
-  withAvatarColor,
-  withAvatarShape,
-} from "../lib/bot-avatar-edit";
-import { deviceVoices, setVoiceForBot, voiceForBot, voiceLabel } from "../lib/bot-voices";
-import { chatModelPickerChoices } from "../lib/chat-model";
-import { COMPUTER_LIFECYCLE_TIMEOUT_MS } from "../lib/computer";
-import { loadDeviceVoiceEnabled } from "../lib/device-voice";
-import { useI18n } from "../lib/i18n";
-import { native, useMobileTokens } from "../lib/native";
-import { createQueuedSave } from "../lib/queued-save";
-import { useSideInsets } from "../lib/side-insets";
-import { thinkingLevelLabel } from "../lib/thinking-level";
-import { errorText } from "../lib/user-error";
-import { stopVoicePlayback } from "../lib/voice";
+  SettingsGroup,
+  SettingsLabel,
+  SettingsRow,
+  SettingsSwitch,
+} from "../components/settings/settings-group";
+import { GrowingTextInput } from "../components/ui/growing-text-input";
+import type { MenuPickerChoice } from "../components/ui/menu-picker";
+import { MenuPicker, MenuPickerMenu } from "../components/ui/menu-picker";
+import { Chevron } from "../components/ui/row-accessories";
+import type { MobileModel, MobileModelCredential } from "../lib/api/mobile-types";
+import { errorText } from "../lib/api/user-error";
+import { botReadsIn, useBotSetting, useNotifyOnFinish } from "../lib/bots/bot-setting";
+import { CallKeyboardContext } from "../lib/calls/call-keyboard-context";
+import { loadSpeechRate, speechRate } from "../lib/calls/speech-rate-preference";
+import { COMPUTER_LIFECYCLE_TIMEOUT_MS } from "../lib/computers/computer";
+import { useDateLocale } from "../lib/i18n/i18n";
+import { useSideInsets } from "../lib/layout/side-insets";
+import { native, useMobileTokens } from "../lib/native/native";
+import { useScreenHeader } from "../lib/navigation/screen-header";
+import { formRead, rpcQuery, useSave } from "../lib/query/query";
+import { useScreenQuery } from "../lib/query/screen-query";
+import { notifyConversationCleared } from "../lib/thread/conversation-cleared";
+import { deviceVoices, setVoiceForBot, voiceForBot, voiceLabel } from "../lib/voice/bot-voices";
+import { loadDeviceVoiceEnabled } from "../lib/voice/device-voice";
+import { stopVoicePlayback } from "../lib/voice/voice";
 
+type BotSettingsParams = { botId: string; model?: string; focus?: string };
+
+/** Keyed by the bot, so nothing edited or saving for one bot reaches another opened in place. */
 export default function BotSettingsScreen() {
+  const { botId } = useLocalSearchParams<BotSettingsParams>();
+  return <BotSettings key={botId} />;
+}
+
+function BotSettings() {
+  const rootAvoidsKeyboard = useContext(CallKeyboardContext);
   const sideInsets = useSideInsets();
   const tokens = useMobileTokens();
-  const { t } = useI18n();
+  const { t } = useLingui();
+  const dateLocale = useDateLocale();
   const router = useRouter();
-  const {
-    botId,
-    model: pickedModel,
-    focus,
-  } = useLocalSearchParams<{ botId: string; model?: string; focus?: string }>();
-  const scrollRef = useRef<ScrollView>(null);
+  const navigation =
+    useNavigation<NativeStackNavigationProp<{ "bot-settings": BotSettingsParams }>>();
+  const { botId, model: pickedModel, focus } = useLocalSearchParams<BotSettingsParams>();
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const modelY = useRef(0);
-  const [bot, setBot] = useState<Bot | null>(null);
-  const [name, setName] = useState("");
+  const botQuery = useScreenQuery(formRead(rpcQuery("bots/get", { botId })), {
+    enabled: Boolean(botId),
+    onForeground: false,
+  });
+  const bot = botQuery.data ?? null;
   const [description, setDescription] = useState("");
   const [instructions, setInstructions] = useState("");
-  const [color, setColor] = useState<string>(BOT_COLORS[0]);
+  const [color, setColor] = useState<string>(DEFAULT_BOT_AVATAR_COLOR);
   const [computerMode, setComputerMode] = useState<ComputerMode>("team");
   const [avatarSet, setAvatarSet] = useState<BotAvatarSet>("organic");
   const [avatarOpen, setAvatarOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(focus === "model" || pickedModel !== undefined);
   const [modelKey, setModelKey] = useState("");
   const [thinkingLevel, setThinkingLevel] = useState("");
-  const [notifyOnFinish, setNotifyOnFinish] = useState(true);
   const [autoSpeak, setAutoSpeak] = useState(false);
-  const [crossSpaceCommunication, setCrossSpaceCommunication] = useState(true);
-  const [fleetManagement, setFleetManagement] = useState(true);
-  const [credentials, setCredentials] = useState<MobileModelCredential[]>([]);
-  const [catalog, setCatalog] = useState<MobileModel[]>([]);
-  const [me, setMe] = useState<MobileMe | null>(null);
-  const [modelMetaReady, setModelMetaReady] = useState(false);
-  const [modelMetaError, setModelMetaError] = useState<string | null>(null);
+  // A setting this screen no longer offers still shows while the bot has it changed from the
+  // default, so it can be put back. Decided once, so the row stays to undo a change.
+  const [changed, setChanged] = useState<{
+    botId: string;
+    readAloud: boolean;
+    dailyCheckIns: boolean;
+    crossSpaceCommunication: boolean;
+    fleetManagement: boolean;
+    replyMode: boolean;
+  } | null>(null);
+  const meQuery = useScreenQuery(rpcQuery("me"));
+  const catalogQuery = useScreenQuery(rpcQuery("models/list"));
+  const credentialsQuery = useScreenQuery(rpcQuery("models/credentials"));
+  const me = meQuery.data ?? null;
+  const catalog = catalogQuery.data ?? NO_MODELS;
+  const credentials = credentialsQuery.data ?? NO_CREDENTIALS;
+  const modelMetaReady = Boolean(meQuery.data && catalogQuery.data && credentialsQuery.data);
+  const modelMetaFailure = meQuery.error ?? catalogQuery.error ?? credentialsQuery.error;
+  const modelMetaError =
+    modelMetaFailure && !modelMetaReady
+      ? errorText(modelMetaFailure, t`Could not load model settings`)
+      : null;
   const [error, setError] = useState<string | null>(null);
+  const shownError =
+    error ?? (botQuery.error && !bot ? errorText(botQuery.error, t`Could not load bot`) : null);
+  const computerMaintenanceRows = useComputerMaintenanceRows(botId);
+  const computerHomeVersionRows = useComputerHomeVersionRows(botId);
   const [deviceVoiceEnabled, setDeviceVoiceEnabled] = useState(false);
   const [voices, setVoices] = useState<Voice[]>([]);
   const [voiceId, setVoiceId] = useState<string | undefined>();
   const savedVoiceId = useRef<string | undefined>(undefined);
   const voiceChoice = useRef(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
 
-  const crossSpaceSave = useMemo(
-    () =>
-      createQueuedSave<boolean>(false, {
-        save: async (value) => {
-          await rpc("bots/update", { botId, crossSpaceCommunication: value });
-        },
-        onChange: setCrossSpaceCommunication,
-        onError: (err) => setError(errorText(err, t("Could not save bot"))),
-      }),
-    [botId, t],
+  const saveFailed = (failure: Error) => setError(errorText(failure, t`Could not save bot`));
+  const nameSetting = useBotSetting(botId, "name", bot?.name ?? "", {
+    onFailed: (failure) => setError(errorText(failure)),
+  });
+  const notify = useNotifyOnFinish(botId, bot?.notifyOnFinish ?? true, (failure) =>
+    setError(errorText(failure)),
   );
+  const dailyCheckIns = useBotSetting(botId, "dailyCheckIns", bot?.dailyCheckIns ?? true, {
+    onFailed: saveFailed,
+  });
+  const crossSpace = useBotSetting(
+    botId,
+    "crossSpaceCommunication",
+    bot?.crossSpaceCommunication ?? true,
+    { onFailed: saveFailed },
+  );
+  const fleet = useBotSetting(botId, "fleetManagement", bot?.fleetManagement ?? true, {
+    onFailed: saveFailed,
+  });
+  const replyMode = useBotSetting(botId, "replyMode", bot?.replyMode ?? "chat", {
+    onFailed: saveFailed,
+  });
+  const conversationMode = useBotSetting(
+    botId,
+    "conversationMode",
+    bot?.conversationMode ?? "shared",
+    { onFailed: saveFailed },
+  );
+  // Save leaves the screen, so it waits for the settings that save at once.
+  const settingsSaving =
+    nameSetting.pending ||
+    notify.pending ||
+    dailyCheckIns.pending ||
+    crossSpace.pending ||
+    fleet.pending ||
+    replyMode.pending ||
+    conversationMode.pending;
 
-  const fleetSave = useMemo(
-    () =>
-      createQueuedSave<boolean>(false, {
-        save: async (value) => {
-          await rpc("bots/update", { botId, fleetManagement: value });
-        },
-        onChange: setFleetManagement,
-        onError: (err) => setError(errorText(err, t("Could not save bot"))),
-      }),
-    [botId, t],
-  );
-
-  const notifySave = useMemo(
-    () =>
-      createQueuedSave<boolean>(true, {
-        save: async (notifyOnFinish) => {
-          await rpc("bots/update", { botId, notifyOnFinish });
-        },
-        onChange: setNotifyOnFinish,
-        onError: (err) => setError(errorText(err)),
-      }),
-    [botId],
-  );
-  const nameSave = useMemo(
-    () =>
-      createQueuedSave<string>("", {
-        save: async (name) => {
-          await rpc("bots/update", { botId, name });
-        },
-        onChange: setName,
-        onSaved: async (name) => {
-          setBot((prev) => (prev ? { ...prev, name } : prev));
-        },
-        onError: (err) => setError(errorText(err)),
-      }),
-    [botId],
-  );
-
+  // The form starts from the bot as read; a later read moves only the fields not edited since.
+  const baseline = useRef<Bot | null>(null);
   useEffect(() => {
-    if (!botId) return;
-    void rpc("bots/get", { botId })
-      .then((next) => {
-        setBot(next);
-        setName(next.name);
-        nameSave.reset(next.name);
-        notifySave.reset(next.notifyOnFinish ?? true);
-        setDescription(next.description ?? "");
-        setInstructions(next.instructions ?? "");
-        setColor(next.color);
-        setAvatarSet(resolveBotAvatarSet(next.avatarSet));
-        setComputerMode(next.computerMode);
-        setModelKey(
-          next.modelProvider && next.modelId
-            ? modelOptionKey(next.modelProvider, next.modelId)
-            : "",
-        );
-        setThinkingLevel(next.thinkingLevel ?? "");
-        setAutoSpeak(next.autoSpeak);
-        setNotifyOnFinish(next.notifyOnFinish ?? true);
-        setCrossSpaceCommunication(next.crossSpaceCommunication ?? true);
-        crossSpaceSave.reset(next.crossSpaceCommunication ?? true);
-        setFleetManagement(next.fleetManagement);
-        fleetSave.reset(next.fleetManagement);
-      })
-      .catch((err) => setError(errorText(err, t("Could not load bot"))));
-  }, [botId, crossSpaceSave, fleetSave, notifySave, nameSave]);
+    const next = botQuery.data;
+    if (!next) return;
+    const previous = baseline.current;
+    baseline.current = next;
+    function follow<T>(set: Dispatch<SetStateAction<T>>, read: (from: Bot) => T) {
+      set((current) => (!previous || current === read(previous) ? read(next!) : current));
+    }
+    follow(setDescription, (from) => from.description ?? "");
+    follow(setInstructions, (from) => from.instructions ?? "");
+    follow(setColor, (from) => from.color);
+    follow(setAvatarSet, (from) => resolveBotAvatarSet(from.avatarSet));
+    follow(setComputerMode, (from) => from.computerMode);
+    follow(setModelKey, botModelKey);
+    follow<string>(setThinkingLevel, (from) => from.thinkingLevel ?? "");
+    follow(setAutoSpeak, (from) => from.autoSpeak);
+    setChanged(
+      (current) =>
+        (current?.botId === next.id ? current : null) ?? {
+          botId: next.id,
+          readAloud: next.autoSpeak,
+          dailyCheckIns: next.dailyCheckIns === false,
+          crossSpaceCommunication: next.crossSpaceCommunication === false,
+          fleetManagement: !next.fleetManagement,
+          replyMode: next.replyMode === "messages",
+        },
+    );
+  }, [botQuery.data]);
 
-  useEffect(() => {
-    void Promise.all([rpc("me"), rpc("models/list"), rpc("models/credentials")])
-      .then(([nextMe, nextCatalog, nextCredentials]) => {
-        setMe(nextMe);
-        setCatalog(nextCatalog);
-        setCredentials(nextCredentials);
-        setModelMetaError(null);
-        setModelMetaReady(true);
-      })
-      .catch((err) => {
-        setModelMetaReady(false);
-        setModelMetaError(errorText(err, t("Could not load model settings")));
-      });
-  }, [t]);
+  // Read each render, so model names follow a change of language.
+  const modelState = botModelState({
+    credentials,
+    catalog: catalog.map(localizeModelEntry),
+    me,
+    modelKey,
+  });
+  const {
+    selectedModel,
+    shownKey,
+    choices: modelChoices,
+    thinkingLevels: thinkingOptions,
+    defaultThinkingLevel,
+    pickedModelKey,
+    savedThinkingLevel,
+  } = modelState;
 
-  const storedModel = modelKey ? parseModelOptionKey(modelKey) : null;
-  const selectedModel = storedModel
-    ? {
-        provider: storedModel.provider,
-        modelId: resolveSelectableModelId(catalog, storedModel.provider, storedModel.modelId),
-      }
-    : null;
-  const selectedModelKey = selectedModel
-    ? modelOptionKey(selectedModel.provider, selectedModel.modelId)
-    : "";
+  const lockedModel = memberLimits(useScreenQuery(rpcQuery("spacePolicy/get")).data).model;
+  const lockedModelLabel = lockedModel
+    ? (catalog
+        .map(localizeModelEntry)
+        .find(
+          (entry) => entry.provider === lockedModel.provider && entry.id === lockedModel.modelId,
+        )?.label ?? lockedModel.modelId)
+    : undefined;
 
-  const effectiveProvider = selectedModel?.provider ?? me?.defaultProvider ?? null;
-  const effectiveModelId = selectedModel?.modelId ?? me?.defaultModel ?? null;
-  const effectiveEntry =
-    effectiveProvider && effectiveModelId
-      ? catalog.find(
-          (entry) =>
-            entry.provider === effectiveProvider &&
-            resolveSelectableModelId(catalog, entry.provider, entry.id) === effectiveModelId,
-        )
-      : undefined;
-  const effectiveCredential = credentialForModel(credentials, effectiveProvider, effectiveModelId);
-  const thinkingOptions = (
-    effectiveCredential?.thinkingLevels ??
-    effectiveEntry?.thinkingLevels ??
-    []
-  ).filter((level) => level !== "off");
-
-  const modelChoices = useMemo(
-    () => chatModelPickerChoices(me, catalog, credentials, selectedModelKey, t),
-    [catalog, credentials, me, selectedModelKey, t],
-  );
-
-  const thinkingChoices: MenuPickerChoice[] = useMemo(
-    () => [
-      { key: "", label: t("Default") },
-      ...thinkingOptions.map((level) => ({
-        key: level,
-        label: thinkingLevelLabel(level, t),
-      })),
-    ],
-    [t, thinkingOptions],
-  );
+  const thinkingChoices: MenuPickerChoice[] = thinkingOptions.map((level) => ({
+    key: level,
+    label: thinkingLevelLabel(level),
+  }));
 
   useEffect(() => {
     if (focus === "model") setAdvancedOpen(true);
   }, [focus]);
 
   function selectModel(key: string) {
-    if (key === selectedModelKey) return;
-    setModelKey(key);
+    const saved = pickedModelKey(key);
+    if (saved === undefined) return;
+    setModelKey(saved);
     setThinkingLevel("");
   }
 
-  // The searchable model list hands its pick back as a one-shot route param.
+  // Clear the pick on this screen's route, which can mount before the root router is ready.
   useEffect(() => {
     if (pickedModel === undefined) return;
-    router.setParams({ model: undefined });
+    navigation.setParams({ model: undefined });
     setAdvancedOpen(true);
     selectModel(pickedModel);
-  }, [pickedModel]);
+  }, [navigation, pickedModel]);
 
   function applyVoices(available: Voice[], assigned: string | undefined) {
     setVoices(available);
@@ -258,7 +260,7 @@ export default function BotSettingsScreen() {
 
   function failVoices() {
     setVoices([]);
-    setVoiceError(t("Could not load voices"));
+    setVoiceError(t`Could not load voices`);
   }
 
   useFocusEffect(
@@ -307,20 +309,23 @@ export default function BotSettingsScreen() {
     } catch {
       if (choice !== voiceChoice.current) return;
       setVoiceId(savedVoiceId.current);
-      setError(t("Could not save that voice"));
+      setError(t`Could not save that voice`);
       return;
     }
     if (choice !== voiceChoice.current) return;
     try {
       // Native speech loads only when a voice is previewed, as in lib/voice.
       const Speech = await import("expo-speech");
+      // A sample never waits on storage; it plays at the speed this device already knows.
+      void loadSpeechRate();
+      const rate = speechRate();
       if (choice !== voiceChoice.current) return;
       await Speech.stop();
       if (choice !== voiceChoice.current) return;
-      const sampleName = name.trim();
+      const sampleName = nameSetting.value.trim();
       Speech.speak(
-        sampleName ? t("Hi, I'm {name}.", { name: sampleName }) : t("Hi, this is how I'll sound."),
-        { voice: voice.identifier },
+        sampleName ? t`Hi, I'm ${ph({ name: sampleName })}.` : t`Hi, this is how I'll sound.`,
+        { voice: voice.identifier, rate },
       );
     } catch {
       // The choice is already saved. A sample that cannot play is not a failed save.
@@ -328,7 +333,7 @@ export default function BotSettingsScreen() {
   }
 
   const currentVoice = voices.find((voice) => voice.identifier === voiceId);
-  const currentVoiceLabel = currentVoice ? voiceLabel(currentVoice) : t("Default");
+  const currentVoiceLabel = currentVoice ? voiceLabel(currentVoice) : t`Default`;
 
   async function retryDeviceVoices() {
     if (!botId) return;
@@ -340,14 +345,19 @@ export default function BotSettingsScreen() {
     }
   }
 
-  async function save() {
-    if (!botId || !bot || pending) return;
-    setPending(true);
-    setError(null);
-    try {
-      const profile = { description: description.trim() };
+  const restoring = useSave({
+    save: async (input: { versionId: string; expectedInstructions: string }, send) => {
+      const reads = botReadsIn(botId);
+      reads.patch(await send("bots/restoreInstructions", { botId, ...input }));
+    },
+    onFailed: (failure) => setError(errorText(failure)),
+  });
+  const saving = useSave({
+    save: async (_, send) => {
+      const reads = botReadsIn(botId);
+      if (!bot) return;
       const selected = selectedModel;
-      const input: {
+      const update: {
         botId: string;
         description?: string;
         instructions?: string;
@@ -356,61 +366,82 @@ export default function BotSettingsScreen() {
         avatarSet?: BotAvatarSet;
         modelProvider?: string | null;
         modelId?: string | null;
+        modelCredentialId?: string | null;
         thinkingLevel?: ThinkingLevel | null;
         autoSpeak?: boolean;
       } = { botId };
-      if (profile.description !== (bot.description ?? "")) {
-        input.description = profile.description;
-      }
+      if (description.trim() !== (bot.description ?? "")) update.description = description.trim();
       if (instructions !== bot.instructions) {
-        input.instructions = instructions;
-        input.expectedInstructions = bot.instructions;
+        update.instructions = instructions;
+        update.expectedInstructions = bot.instructions;
       }
-      if (color !== bot.color) input.color = color;
-      if (avatarSet !== resolveBotAvatarSet(bot.avatarSet)) input.avatarSet = avatarSet;
+      if (color !== bot.color) update.color = color;
+      if (avatarSet !== resolveBotAvatarSet(bot.avatarSet)) update.avatarSet = avatarSet;
+      // A model the Space locks is not the bot's to change, so edits never send one.
       const modelChanged =
-        (selected?.provider ?? null) !== (bot.modelProvider ?? null) ||
-        (selected?.modelId ?? null) !== (bot.modelId ?? null);
+        !lockedModel &&
+        ((selected?.provider ?? null) !== (bot.modelProvider ?? null) ||
+          (selected?.modelId ?? null) !== (bot.modelId ?? null) ||
+          (selected?.credentialId ?? null) !== (bot.modelCredentialId ?? null));
       const thinkingChanged = (thinkingLevel || null) !== (bot.thinkingLevel ?? null);
       if (modelChanged) {
-        input.modelProvider = selected?.provider ?? null;
-        input.modelId = selected?.modelId ?? null;
+        update.modelProvider = selected?.provider ?? null;
+        update.modelId = selected?.modelId ?? null;
+        update.modelCredentialId = selected?.credentialId ?? null;
       }
       if (modelMetaReady && (modelChanged || thinkingChanged)) {
-        input.thinkingLevel = thinkingOptions.length
+        update.thinkingLevel = thinkingOptions.length
           ? ((thinkingLevel || null) as ThinkingLevel | null)
           : null;
       }
-      if (autoSpeak !== bot.autoSpeak) input.autoSpeak = autoSpeak;
+      if (autoSpeak !== bot.autoSpeak) update.autoSpeak = autoSpeak;
       if (computerMode !== bot.computerMode) {
-        await rpc(
+        await send(
           "bots/setComputer",
           { botId, mode: computerMode },
           { timeoutMs: COMPUTER_LIFECYCLE_TIMEOUT_MS },
         );
-        setBot((prev) => (prev ? { ...prev, computerMode } : prev));
+        reads.patch({ computerMode });
       }
       // Use key presence so clearing description to "" still persists.
-      if (Object.keys(input).length > 1) {
-        const updated = await rpc("bots/update", input);
-        // Saved edits and their history become the baseline, so a retry after a failed switch write
-        // does not resend them.
-        const { botId: _botId, expectedInstructions: _expected, ...saved } = input;
-        setBot((prev) => (prev ? { ...prev, ...saved, ...updated } : prev));
+      if (Object.keys(update).length > 1) {
+        const updated = await send("bots/update", update);
+        // Saved edits and their history become the baseline, so a retry does not resend them.
+        const { botId: _botId, expectedInstructions: _expected, ...saved } = update;
+        reads.patch({ ...saved, ...updated });
       }
-      await Promise.all([
-        crossSpaceSave.flush(),
-        fleetSave.flush(),
-        notifySave.flush(),
-        nameSave.flush(),
-      ]);
-      router.back();
-    } catch (err) {
-      setError(errorText(err, t("Could not save bot")));
-    } finally {
-      setPending(false);
-    }
+    },
+    onSaved: () => router.back(),
+    onFailed: (failure) => {
+      const message = errorText(failure, t`Could not save bot`);
+      setError(message);
+      // Save sits in the header, so the form's message may be scrolled out of view.
+      Alert.alert(message);
+    },
+    closesScreen: true,
+  });
+  const pending = saving.pending || restoring.pending;
+  function save() {
+    if (!botId || !bot || pending || settingsSaving) return;
+    setError(null);
+    saving.run();
   }
+  const exportBot = useSave({
+    save: async (_, send) => {
+      const manifest = await send("export/bot", { botId });
+      await Share.share({ message: JSON.stringify(manifest, null, 2) });
+    },
+    onFailed: (failure) => setError(errorText(failure)),
+  });
+  const clearConversation = useSave({
+    save: async (_, send) => {
+      await send("threads/clear", { botId });
+      notifyConversationCleared(botId);
+    },
+    onSaved: () => router.back(),
+    onFailed: (failure) => setError(errorText(failure)),
+    closesScreen: true,
+  });
 
   const dirty =
     bot &&
@@ -420,54 +451,60 @@ export default function BotSettingsScreen() {
       avatarSet !== resolveBotAvatarSet(bot.avatarSet) ||
       computerMode !== bot.computerMode ||
       autoSpeak !== bot.autoSpeak ||
-      (selectedModel?.provider ?? null) !== (bot.modelProvider ?? null) ||
-      (selectedModel?.modelId ?? null) !== (bot.modelId ?? null) ||
-      (thinkingLevel || null) !== (bot.thinkingLevel ?? null));
+      (!lockedModel &&
+        ((selectedModel?.provider ?? null) !== (bot.modelProvider ?? null) ||
+          (selectedModel?.modelId ?? null) !== (bot.modelId ?? null) ||
+          (selectedModel?.credentialId ?? null) !== (bot.modelCredentialId ?? null) ||
+          (thinkingLevel || null) !== (bot.thinkingLevel ?? null))));
 
-  const voiceValue = (
-    <Text
-      numberOfLines={1}
-      style={[styles.rowValue, { color: voiceError ? tokens.destructive : tokens.foreground }]}
-    >
-      {voiceError ?? currentVoiceLabel}
-    </Text>
-  );
+  useScreenHeader({
+    action: dirty
+      ? {
+          label: t`Save`,
+          disabled: !nameSetting.value.trim(),
+          busy: pending || settingsSaving,
+          onPress: save,
+        }
+      : null,
+  });
+
   const hasVoiceMenu = !voiceError && voices.length > 1;
   const voiceRowContent = (
-    <View
-      accessibilityLabel={hasVoiceMenu ? t("Device voice") : undefined}
-      accessibilityRole={hasVoiceMenu ? "button" : undefined}
-      accessibilityValue={hasVoiceMenu ? { text: currentVoiceLabel } : undefined}
-      accessible={hasVoiceMenu}
-      style={styles.row}
-    >
-      <Text style={[styles.rowLabel, { color: tokens.foreground }]}>{t("Device voice")}</Text>
-      {hasVoiceMenu ? (
-        <View style={styles.voiceTrigger}>
-          {voiceValue}
+    <SettingsRow
+      accessible
+      accessibilityLabel={t`Device voice`}
+      accessibilityRole={hasVoiceMenu || voiceError ? "button" : undefined}
+      accessibilityValue={{ text: voiceError ?? currentVoiceLabel }}
+      onPress={voiceError ? () => void retryDeviceVoices() : undefined}
+      title={t`Device voice`}
+      value={voiceError ? undefined : currentVoiceLabel}
+      trailing={
+        voiceError ? (
+          <Text numberOfLines={1} style={[styles.voiceError, { color: tokens.destructive }]}>
+            {voiceError}
+          </Text>
+        ) : hasVoiceMenu ? (
           <NativeSymbol
             android="chevron-expand"
             color={native.tertiaryLabel}
             ios="chevron.up.chevron.down"
             size={13}
           />
-        </View>
-      ) : (
-        voiceValue
-      )}
-    </View>
+        ) : undefined
+      }
+    />
   );
   const voiceRow = hasVoiceMenu ? (
     <MenuPickerMenu
       choices={voices.map((voice) => ({ key: voice.identifier, label: voiceLabel(voice) }))}
-      label={t("Device voice")}
+      label={t`Device voice`}
       onChange={(key) => {
         const voice = voices.find((candidate) => candidate.identifier === key);
         if (voice) void chooseVoice(voice);
       }}
       value={voiceId ?? ""}
     >
-      {voiceRowContent}
+      <View>{voiceRowContent}</View>
     </MenuPickerMenu>
   ) : (
     voiceRowContent
@@ -475,12 +512,12 @@ export default function BotSettingsScreen() {
 
   return (
     <>
-      <Stack.Screen options={glassHeaderOptions(t("Chat settings"))} />
+      <Stack.Screen options={glassHeaderOptions(t`Chat settings`)} />
       <ScrollView
         ref={scrollRef}
         style={[{ flex: 1, backgroundColor: tokens.background }, sideInsets]}
         contentContainerStyle={{ padding: 24 }}
-        automaticallyAdjustKeyboardInsets
+        automaticallyAdjustKeyboardInsets={!rootAvoidsKeyboard}
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -489,7 +526,7 @@ export default function BotSettingsScreen() {
           <View style={{ alignItems: "center", marginBottom: 24 }}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={t("Edit avatar")}
+              accessibilityLabel={t`Edit avatar`}
               onPress={() => setAvatarOpen(true)}
               style={{ padding: 4 }}
             >
@@ -517,34 +554,38 @@ export default function BotSettingsScreen() {
         ) : null}
         <View style={{ alignItems: "center", gap: 4, marginTop: -16, marginBottom: -8 }}>
           <ProfileEditDialog
-            label={t("Name")}
-            editLabel={t("Edit name")}
-            value={name}
+            label={t`Name`}
+            editLabel={t`Edit name`}
+            value={nameSetting.value}
             maxLength={BOT_NAME_MAX_LENGTH}
             large
             onCommit={async (value) => {
-              if (value && botId) nameSave.update(value);
+              if (value && botId && !saving.pending) nameSetting.set(value);
             }}
           />
         </View>
         <View style={{ marginTop: 24 }}>
-          <SettingsGroup label={t("Notifications")}>
-            <View style={styles.row}>
-              <Text style={[styles.rowLabel, { color: tokens.foreground }]}>
-                {t("When it finishes or needs input")}
-              </Text>
-              <NativeSwitch
-                accessibilityLabel={t("When it finishes or needs input")}
-                value={notifyOnFinish}
-                onValueChange={(value) => notifySave.update(value)}
-              />
-            </View>
+          <SettingsGroup label={t`Notifications`}>
+            <SettingsSwitch
+              label={t`When it finishes or needs input`}
+              value={notify.value}
+              disabled={saving.pending}
+              onChange={notify.set}
+            />
           </SettingsGroup>
         </View>
-        {botId ? <BotContextCards key={botId} botId={botId} /> : null}
+        {botId ? (
+          <BotContextCards
+            key={`${botId}-work`}
+            botId={botId}
+            section="work"
+            conversationMode={conversationMode.value}
+          />
+        ) : null}
+        {botId ? <MemorySuggestions key={`${botId}-suggestions`} botId={botId} /> : null}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={t("Advanced")}
+          accessibilityLabel={t`Advanced`}
           accessibilityState={{ expanded: advancedOpen }}
           onPress={() => setAdvancedOpen((open) => !open)}
           style={{
@@ -555,8 +596,8 @@ export default function BotSettingsScreen() {
             justifyContent: "space-between",
           }}
         >
-          <Text style={[styles.sectionHeading, { color: tokens.mutedForeground }]}>
-            {t("Advanced")}
+          <Text style={{ color: native.secondaryLabel, ...typeScale.caption, paddingStart: 16 }}>
+            {t`Advanced`}
           </Text>
           <Chevron expanded={advancedOpen} />
         </Pressable>
@@ -569,118 +610,185 @@ export default function BotSettingsScreen() {
                 scrollRef.current?.scrollTo({ y: modelY.current, animated: true });
             }}
           >
-            <SettingsGroup label={t("Model")}>
-              <MenuPicker
-                plain
-                choices={modelChoices}
-                label={t("Model")}
-                showLabel={false}
-                onChange={selectModel}
-                onPress={
-                  modelChoices.length > MODEL_SEARCH_THRESHOLD
-                    ? () =>
-                        router.push({
-                          pathname: "/bot-model",
-                          params: { botId, value: selectedModelKey },
-                        })
-                    : undefined
-                }
-                value={selectedModelKey}
+            {botId ? (
+              <BotContextCards
+                key={`${botId}-memory`}
+                botId={botId}
+                section="memory"
+                conversationMode={conversationMode.value}
+                canEditBotMemory={bot?.canChangeConversationMode ?? true}
               />
-              {thinkingOptions.length ? (
-                <MenuPicker
-                  plain
-                  choices={thinkingChoices}
-                  label={t("Thinking")}
-                  onChange={setThinkingLevel}
-                  value={thinkingLevel}
-                />
-              ) : null}
-            </SettingsGroup>
-            {modelMetaError ? (
-              <Text style={{ color: tokens.mutedForeground, marginTop: 12, fontSize: 13 }}>
-                {modelMetaError}
-              </Text>
             ) : null}
-
-            <SettingsGroup label={t("Computer")}>
-              <ComputerModePicker plain value={computerMode} onChange={setComputerMode} />
-            </SettingsGroup>
-            <SettingsGroup label={t("Voice")}>
-              <View style={styles.row}>
-                <Text style={[styles.rowLabel, { color: tokens.foreground }]}>
-                  {t("Read replies aloud")}
-                </Text>
-                <NativeSwitch
-                  accessibilityLabel={t("Read replies aloud")}
-                  onValueChange={setAutoSpeak}
-                  value={autoSpeak}
+            <SettingsGroup label={t`Model`} footer={modelMetaError ?? undefined}>
+              {lockedModelLabel ? (
+                // The Space runs every bot on this model.
+                <MenuPicker
+                  choices={[{ key: "locked", label: lockedModelLabel }]}
+                  label={t`Model`}
+                  showLabel={false}
+                  onChange={() => undefined}
+                  value="locked"
+                  disabled
                 />
-              </View>
-              {deviceVoiceEnabled ? (
-                voiceError ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("Device voice")}
-                    accessibilityValue={{ text: voiceError }}
-                    onPress={() => void retryDeviceVoices()}
-                  >
-                    {voiceRow}
-                  </Pressable>
-                ) : (
-                  voiceRow
-                )
+              ) : (
+                <MenuPicker
+                  choices={modelChoices}
+                  label={t`Model`}
+                  showLabel={false}
+                  onChange={selectModel}
+                  onPress={
+                    modelChoices.length > MODEL_SEARCH_THRESHOLD
+                      ? () =>
+                          router.push({
+                            pathname: "/bot-model",
+                            params: { botId, value: shownKey },
+                          })
+                      : undefined
+                  }
+                  value={shownKey}
+                />
+              )}
+              {thinkingOptions.length && !lockedModelLabel ? (
+                <MenuPicker
+                  choices={thinkingChoices}
+                  label={t`Thinking`}
+                  onChange={(level) =>
+                    setThinkingLevel(savedThinkingLevel(level as ThinkingLevel) ?? "")
+                  }
+                  value={thinkingLevel || defaultThinkingLevel}
+                />
               ) : null}
             </SettingsGroup>
-            <SettingsGroup label={t("Permissions")}>
-              <View style={styles.row}>
-                <Text style={[styles.rowLabel, { color: tokens.foreground }]}>
-                  {t("Allow cross-space bot communication")}
-                </Text>
-                <NativeSwitch
-                  accessibilityLabel={t("Allow cross-space bot communication")}
-                  value={crossSpaceCommunication}
-                  onValueChange={(value) => {
-                    if (!botId) return;
-                    setError(null);
-                    crossSpaceSave.update(value);
-                  }}
-                />
-              </View>
-              <View style={styles.row}>
-                <Text style={[styles.rowLabel, { color: tokens.foreground }]}>
-                  {t("Manage other bots")}
-                </Text>
-                <NativeSwitch
-                  accessibilityLabel={t("Manage other bots")}
-                  onValueChange={(value) => {
-                    if (!botId) return;
-                    setError(null);
-                    fleetSave.update(value);
-                  }}
-                  value={fleetManagement}
-                />
-              </View>
+            <SettingsGroup>
+              <SettingsSwitch
+                label={t`Own computer`}
+                value={computerMode === "dedicated"}
+                onChange={(value) => setComputerMode(value ? "dedicated" : "team")}
+              />
+              {computerMaintenanceRows}
+              {computerHomeVersionRows}
             </SettingsGroup>
-            <View>
+            {/* Only someone who can switch it sees a shared bot's choice; a private bot always says so. */}
+            {bot?.canChangeConversationMode || conversationMode.value === "private" ? (
+              <SettingsGroup>
+                <MenuPicker
+                  choices={[
+                    { key: "shared", label: t`Shared` },
+                    { key: "private", label: t`Private per member` },
+                  ]}
+                  label={t`Conversations`}
+                  disabled={!bot?.canChangeConversationMode || saving.pending}
+                  onChange={(mode) => {
+                    if (!botId || (mode !== "shared" && mode !== "private")) return;
+                    if (mode === conversationMode.value) return;
+                    // A switch changes where every member's next message goes, so it is confirmed.
+                    Alert.alert(
+                      mode === "private" ? t`Make chats private?` : t`Make chats shared?`,
+                      mode === "private"
+                        ? t`Each member gets their own chat and computer.`
+                        : t`Private chats stay private.`,
+                      [
+                        { text: t`Cancel`, style: "cancel" },
+                        {
+                          text: mode === "private" ? t`Make private` : t`Make shared`,
+                          onPress: () => {
+                            setError(null);
+                            conversationMode.set(mode);
+                          },
+                        },
+                      ],
+                    );
+                  }}
+                  value={conversationMode.value}
+                />
+              </SettingsGroup>
+            ) : null}
+            {changed?.readAloud || deviceVoiceEnabled ? (
+              <SettingsGroup label={t`Voice`}>
+                {changed?.readAloud ? (
+                  <SettingsSwitch
+                    label={t`Read replies aloud`}
+                    onChange={setAutoSpeak}
+                    value={autoSpeak}
+                  />
+                ) : null}
+                {deviceVoiceEnabled ? voiceRow : null}
+              </SettingsGroup>
+            ) : null}
+            {changed?.replyMode || hasLab(me?.labs, "brief_updates") ? (
+              <SettingsGroup>
+                <SettingsSwitch
+                  label={t`Reply in short texts`}
+                  value={replyMode.value === "messages"}
+                  disabled={saving.pending}
+                  onChange={(value) => {
+                    if (!botId) return;
+                    setError(null);
+                    replyMode.set(value ? "messages" : "chat");
+                  }}
+                />
+              </SettingsGroup>
+            ) : null}
+            {changed?.dailyCheckIns ||
+            changed?.crossSpaceCommunication ||
+            changed?.fleetManagement ? (
+              <SettingsGroup label={t`Permissions`}>
+                {changed.dailyCheckIns ? (
+                  <SettingsSwitch
+                    label={t`Daily check-ins on unfinished work`}
+                    value={dailyCheckIns.value}
+                    disabled={saving.pending}
+                    onChange={(value) => {
+                      if (!botId) return;
+                      setError(null);
+                      dailyCheckIns.set(value);
+                    }}
+                  />
+                ) : null}
+                {changed.crossSpaceCommunication ? (
+                  <SettingsSwitch
+                    label={t`Allow cross-space bot communication`}
+                    value={crossSpace.value}
+                    disabled={saving.pending}
+                    onChange={(value) => {
+                      if (!botId) return;
+                      setError(null);
+                      crossSpace.set(value);
+                    }}
+                  />
+                ) : null}
+                {changed.fleetManagement ? (
+                  <SettingsSwitch
+                    label={t`Manage other bots`}
+                    onChange={(value) => {
+                      if (!botId) return;
+                      setError(null);
+                      fleet.set(value);
+                    }}
+                    value={fleet.value}
+                    disabled={saving.pending}
+                  />
+                ) : null}
+              </SettingsGroup>
+            ) : null}
+            <View style={{ gap: 7 }}>
               <View
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
                   paddingEnd: 16,
-                  marginBottom: 8,
                 }}
               >
-                <SettingsSectionHeading>{t("Instructions")}</SettingsSectionHeading>
+                <SettingsLabel>{t`Instructions`}</SettingsLabel>
                 {bot?.instructionHistory?.length && instructions === bot.instructions ? (
                   <View style={{ width: 44 }}>
                     <MenuPickerMenu
-                      label={t("Instruction history")}
+                      label={t`Instruction history`}
                       value=""
                       choices={bot.instructionHistory.map((version) => ({
                         key: version.id,
-                        label: `${new Date(version.createdAt).toLocaleString()} (${version.reason})`,
+                        label: `${new Date(version.createdAt).toLocaleString(dateLocale)} (${version.reason})`,
                       }))}
                       onChange={(versionId) => {
                         if (pending || instructions !== bot.instructions) return;
@@ -688,21 +796,17 @@ export default function BotSettingsScreen() {
                           (item) => item.id === versionId,
                         );
                         if (version)
-                          Alert.alert(t("Restore"), version.instructions, [
-                            { text: t("Cancel"), style: "cancel" },
+                          Alert.alert(t`Restore`, version.instructions, [
+                            { text: t`Cancel`, style: "cancel" },
                             {
-                              text: t("Restore"),
+                              text: t`Restore`,
                               onPress: () => {
-                                void rpc("bots/restoreInstructions", {
-                                  botId: bot.id,
+                                setError(null);
+                                if (saving.pending) return;
+                                restoring.run({
                                   versionId,
-                                  expectedInstructions: bot.instructions,
-                                })
-                                  .then((updated) => {
-                                    setBot(updated);
-                                    setInstructions(updated.instructions ?? "");
-                                  })
-                                  .catch((err) => setError(errorText(err)));
+                                  expectedInstructions: bot.instructions ?? "",
+                                });
                               },
                             },
                           ]);
@@ -711,7 +815,7 @@ export default function BotSettingsScreen() {
                       <View
                         accessible
                         accessibilityRole="button"
-                        accessibilityLabel={t("Instruction history")}
+                        accessibilityLabel={t`Instruction history`}
                         style={{
                           minHeight: 44,
                           minWidth: 44,
@@ -731,79 +835,59 @@ export default function BotSettingsScreen() {
                 ) : null}
               </View>
               <GrowingTextInput
-                label={t("Instructions")}
+                label={t`Instructions`}
                 maxLength={BOT_INSTRUCTIONS_MAX_LENGTH}
                 value={instructions}
+                editable={!pending}
                 onChangeText={setInstructions}
-                backgroundColor={native.fill}
+                backgroundColor={native.groupedCell}
+                fontSize={17}
               />
             </View>
-            <SettingsGroup label={t("How other bots see it")}>
+            <SettingsGroup label={t`How other bots see it`}>
               <GrowingTextInput
-                label={t("How other bots see it")}
+                label={t`How other bots see it`}
                 value={description}
                 maxLength={BOT_DESCRIPTION_MAX_LENGTH}
                 onChangeText={setDescription}
-                placeholder={t("What this bot is for")}
-                inset={0}
+                placeholder={t`What this bot is for`}
+                fontSize={17}
               />
             </SettingsGroup>
-            <View style={{ paddingHorizontal: 16, borderRadius: 12, backgroundColor: native.fill }}>
-              <Pressable
+            <SettingsGroup>
+              <SettingsRow
                 accessibilityRole="button"
-                accessibilityLabel={t("Export")}
-                style={styles.row}
-                onPress={() => {
-                  void rpc("export/bot", { botId })
-                    .then((manifest) => Share.share({ message: JSON.stringify(manifest, null, 2) }))
-                    .catch((err) => setError(errorText(err)));
-                }}
-              >
-                <Text style={{ color: tokens.foreground, fontSize: 14 }}>{t("Export")}</Text>
-                <NativeSymbol
-                  ios="square.and.arrow.down"
-                  android="download-outline"
-                  size={18}
-                  color={tokens.mutedForeground}
-                />
-              </Pressable>
-              <Pressable
+                title={t`Export`}
+                trailing={
+                  <NativeSymbol
+                    ios="square.and.arrow.down"
+                    android="download-outline"
+                    size={18}
+                    color={native.tertiaryLabel}
+                  />
+                }
+                onPress={() => exportBot.run()}
+              />
+              <SettingsRow
                 accessibilityRole="button"
-                accessibilityLabel={t("Clear conversation")}
-                style={[
-                  styles.row,
-                  { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: native.separator },
-                ]}
+                destructive
+                title={t`Clear conversation`}
                 onPress={() =>
-                  Alert.alert(t("Clear conversation"), undefined, [
-                    { text: t("Cancel"), style: "cancel" },
+                  Alert.alert(t`Clear conversation`, undefined, [
+                    { text: t`Cancel`, style: "cancel" },
                     {
-                      text: t("Clear conversation"),
+                      text: t`Clear conversation`,
                       style: "destructive",
-                      onPress: () => {
-                        void rpc("threads/clear", { botId })
-                          .then(() => router.back())
-                          .catch((err) => setError(errorText(err)));
-                      },
+                      onPress: () => clearConversation.run(),
                     },
                   ])
                 }
-              >
-                <Text style={{ color: tokens.destructive, fontSize: 14 }}>
-                  {t("Clear conversation")}
-                </Text>
-              </Pressable>
-            </View>
+              />
+            </SettingsGroup>
           </View>
         ) : null}
-        {error ? <Text style={{ color: tokens.destructive, marginTop: 16 }}>{error}</Text> : null}
-        {dirty ? (
-          <NativeActionButton
-            disabled={!name.trim() || pending || !bot}
-            label={pending ? t("Saving…") : t("Save")}
-            onPress={() => void save()}
-            style={{ marginTop: 24 }}
-          />
+        {shownError ? (
+          <Text style={{ color: tokens.destructive, marginTop: 16 }}>{shownError}</Text>
         ) : null}
       </ScrollView>
       {avatarOpen ? (
@@ -817,118 +901,38 @@ export default function BotSettingsScreen() {
             contentContainerStyle={{ padding: 24, gap: 16 }}
             style={{ backgroundColor: tokens.background }}
           >
-            <NativeActionButton label={t("Done")} onPress={() => setAvatarOpen(false)} />
-            {bot && isAvatarPhoto(color) ? (
+            <NativeActionButton label={t`Done`} onPress={() => setAvatarOpen(false)} />
+            {bot && botLookState(color).photo ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => setColor(avatarColor(bot.color))}
+                onPress={() => setColor(botLookState(bot.color).color)}
                 style={{ marginTop: 12 }}
               >
                 <Text style={{ color: tokens.mutedForeground, fontSize: 15 }}>
-                  {t("Remove photo")}
+                  {t`Remove photo`}
                 </Text>
               </Pressable>
             ) : null}
             <MenuPicker
-              label={t("Icon set")}
+              label={t`Icon set`}
               choices={[
-                { key: "organic", label: t("Original") },
-                { key: "rakazo", label: t("Rakazo") },
+                { key: "organic", label: t`Original` },
+                { key: "rakazo", label: t`Rakazo` },
               ]}
               value={avatarSet}
               onChange={(next) => {
                 setAvatarSet(resolveBotAvatarSet(next));
-                setColor((current) => avatarColor(current));
+                setColor((current) => botLookState(current).color);
               }}
               plain
             />
-            <Text style={{ color: tokens.mutedForeground, marginTop: 16, fontSize: 14 }}>
-              {t("Color")}
-            </Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: 10, paddingVertical: 8, paddingHorizontal: 4 }}
-              accessibilityRole="radiogroup"
-            >
-              {BOT_COLORS.map((option, index) => (
-                <Pressable
-                  key={option}
-                  accessibilityRole="radio"
-                  accessibilityLabel={t("Color {number}", { number: index + 1 })}
-                  accessibilityState={{ checked: avatarColor(color) === option }}
-                  onPress={() => setColor((current) => withAvatarColor(current, option))}
-                  style={{
-                    width: 36,
-                    height: 36,
-                    borderRadius: 18,
-                    backgroundColor: option,
-                    borderWidth: 3,
-                    borderColor: avatarColor(color) === option ? tokens.foreground : "transparent",
-                  }}
-                />
-              ))}
-            </ScrollView>
-            {bot && !isAvatarPhoto(color) ? (
-              <>
-                <Text style={{ color: tokens.mutedForeground, marginTop: 16, fontSize: 14 }}>
-                  {t("Shape")}
-                </Text>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ gap: 10, paddingVertical: 8, paddingHorizontal: 4 }}
-                  accessibilityRole="radiogroup"
-                >
-                  <Pressable
-                    accessibilityRole="radio"
-                    accessibilityLabel={t("Default")}
-                    accessibilityState={{
-                      checked: avatarSet === "organic" && avatarShape(color) === null,
-                    }}
-                    onPress={() => {
-                      setAvatarSet("organic");
-                      setColor((current) => avatarColor(current));
-                    }}
-                    style={{
-                      padding: 4,
-                      borderRadius: 14,
-                      borderWidth: 2,
-                      borderColor:
-                        avatarSet === "organic" && avatarShape(color) === null
-                          ? tokens.foreground
-                          : "transparent",
-                    }}
-                  >
-                    <BotAvatar color={avatarColor(color)} identity={bot.id} size={36} />
-                  </Pressable>
-                  {Array.from({ length: BOT_AVATAR_SHAPE_COUNT }, (_, shape) => (
-                    <Pressable
-                      key={shape}
-                      accessibilityRole="radio"
-                      accessibilityLabel={t("Shape {number}", { number: shape + 1 })}
-                      accessibilityState={{ checked: avatarShape(color) === shape }}
-                      onPress={() => {
-                        setAvatarSet("organic");
-                        setColor((current) => withAvatarShape(current, shape));
-                      }}
-                      style={{
-                        padding: 4,
-                        borderRadius: 14,
-                        borderWidth: 2,
-                        borderColor:
-                          avatarShape(color) === shape ? tokens.foreground : "transparent",
-                      }}
-                    >
-                      <BotAvatar
-                        color={withAvatarShape(color, shape)}
-                        identity={bot.id}
-                        size={36}
-                      />
-                    </Pressable>
-                  ))}
-                </ScrollView>
-              </>
+            {bot ? (
+              <BotLookPicker
+                value={color}
+                identity={bot.id}
+                avatarSet={avatarSet}
+                onChange={(next) => setColor(next)}
+              />
             ) : null}
           </ScrollView>
         </Modal>
@@ -937,48 +941,9 @@ export default function BotSettingsScreen() {
   );
 }
 
-function SettingsSectionHeading({ children }: { children: string }) {
-  const tokens = useMobileTokens();
-  return (
-    <Text
-      accessibilityRole="header"
-      style={[styles.sectionHeading, { color: tokens.mutedForeground }]}
-    >
-      {children}
-    </Text>
-  );
-}
+const NO_MODELS: MobileModel[] = [];
+const NO_CREDENTIALS: MobileModelCredential[] = [];
 
 const styles = StyleSheet.create({
-  sectionHeading: {
-    fontSize: 12,
-    fontWeight: "500",
-    flexShrink: 1,
-  },
-  row: {
-    minHeight: 44,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 12,
-  },
-  rowLabel: { fontSize: 14, flex: 1 },
-  voiceTrigger: {
-    minHeight: 44,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-  },
-  rowValue: { fontSize: 14, flexShrink: 1, textAlign: "right" },
+  voiceError: { flexShrink: 1, fontSize: 17 },
 });
-
-function SettingsGroup({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <View style={{ gap: 8 }}>
-      <SettingsSectionHeading>{label}</SettingsSectionHeading>
-      <View style={{ padding: 16, gap: 12, borderRadius: 12, backgroundColor: native.fill }}>
-        {children}
-      </View>
-    </View>
-  );
-}

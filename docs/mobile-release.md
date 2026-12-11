@@ -15,12 +15,28 @@ your own branded build, use your own Expo and store accounts.
 3. Configure `EXPO_PUBLIC_API_URL` in the EAS build environment. Production
    builds require a valid HTTPS URL.
 4. Keep store application IDs, team IDs, signing credentials, API keys, and
-   review-account credentials out of Git.
+   review-account credentials out of Git. To override upstream's iOS and Expo
+   identifiers at build time without editing `apps/mobile/app.json`, set:
+   - `RAKAZO_IOS_BUNDLE_ID`: your iOS bundle identifier. App extensions and the
+     share extension's App Group (`group.<bundle identifier>`) follow it. When
+     this differs from `app.json`'s bundle identifier and
+     `RAKAZO_EXPO_PROJECT_ID` is unset, upstream's Expo project ID, owner, and
+     OTA updates are detached so the build cannot pull upstream bundles.
+   - `RAKAZO_APPLE_TEAM_ID`: your 10-character Apple Developer Team ID
+     (`ios.appleTeamId`).
+   - `RAKAZO_EXPO_PROJECT_ID`: your Expo project ID for push tokens and OTA
+     updates (`extra.eas.projectId` and `updates.url`).
+   - `RAKAZO_EXPO_OWNER`: optional Expo account or organization slug (`owner`).
+     When omitted alongside `RAKAZO_EXPO_PROJECT_ID`, upstream's `owner` is
+     removed so EAS resolves ownership from the project ID.
+
+   Keep these variables set for both `expo prebuild` and the native Xcode/EAS
+   build (or in a local untracked `.env`), because `expo-constants` evaluates
+   `app.config.ts` again during the native build phase.
 5. Before a native iOS or Android build, run
    `pnpm --filter @rakazo/mobile exec expo install --check`. Attachment pickers
-   and other Expo native modules must match the SDK (SDK 57 needs
-   `expo-image-picker@~57.0.11`, not 17.x). Use `pnpm exec expo install --fix`
-   from `apps/mobile` if that check fails.
+   and other Expo native modules must match the SDK. Use
+   `pnpm exec expo install --fix` from `apps/mobile` if that check fails.
 
 From `apps/mobile`:
 
@@ -45,8 +61,9 @@ Bump `expo.version` in `apps/mobile/app.json` when native code changes (see
 Over-the-air updates below), then run the `release-mobile` workflow from `main`
 with the App Store "What's New" text. It builds iOS on EAS, uploads it to App
 Store Connect, puts the build on that App Store version with the notes, and
-submits it for review; Apple releases it once approved. The same run publishes
-the Android APK below.
+submits it for review; Apple releases it once approved. The same run submits a
+production Android App Bundle to Google Play for review and publishes the
+Android APK below. The stores review independently, so publication times differ.
 
 It needs these repository secrets:
 
@@ -60,9 +77,38 @@ It needs these repository secrets:
 Re-running it for a version that is already in review leaves that submission
 alone.
 
+If the iOS upload succeeded but App Review submission failed, run `release-mobile`
+with `ios_build_id` set to that finished EAS build's ID and the release notes.
+This retries only App Review: it skips both Android jobs, the iOS build, and the
+upload. The workflow verifies that the reused build belongs to this app and was
+built with the production iOS profile. Review failures include Apple's associated
+validation errors so missing metadata can be corrected before retrying.
+
+## Google Play
+
+Run `release-google-play` from `main` for an Android-only store release, or
+`release-mobile` for both stores. The production EAS profile increments the
+Android version code automatically and retains the production update channel
+and managed upload key. The workflow checks native dependency compatibility,
+builds an AAB, and requires its R8 report to show at least 25% optimization,
+obfuscation, and shrinking, with a crash deobfuscation mapping included.
+
+Configure a Google service account with access to publish this app in Play
+Console, then assign its key under Android submissions in `eas credentials`.
+EAS stores the key; do not commit it or add it to `eas.json`. The workflow uses
+the existing `EXPO_TOKEN` secret to build and submit non-interactively. The
+`GOOGLE_SERVICES_JSON` production file variable is also required for push.
+
+The submit profile targets production with a completed rollout and sends the
+changes for review. Submission success means Google accepted the upload, not
+that it approved or published the app. Check Publishing overview and Production
+in Play Console after submission, and inspect the new bundle's optimization
+scores once processed. Managed publishing can delay release after approval.
+
 ## Android APK
 
-Until Rakazo is on Google Play, Android users can install an APK.
+Android users should install [Rakazo from Google Play](https://play.google.com/store/apps/details?id=com.rakazo.app).
+For manual installation, an APK remains available.
 `release-mobile` publishes it, or run the `release-android-apk` workflow from
 `main` on its own. It builds the `android-apk` EAS profile, signed with the
 project's managed keystore, and replaces the rolling `android` GitHub release,

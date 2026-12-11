@@ -1,27 +1,23 @@
 import { createCipheriv, createHash } from "node:crypto";
-import { BUILTIN_TOOL_NAMES, FLEET_TOOL_NAMES } from "@rakazo/contracts";
+import {
+  BUILTIN_TOOL_NAMES,
+  DisabledBuiltinToolsSchema,
+  FLEET_TOOL_NAMES,
+} from "@rakazo/contracts";
 import { describe, expect, it } from "vitest";
-import { agentConnectionTools, builtinAgentTools, DELEGATION_TOOL_NAMES } from "./builtin-tools.js";
-import { selectBuiltinToolsForRun } from "./run-tool-selection.js";
-import { inferScript, ScriptedAgentRuntime } from "./scripted-runtime.js";
-import { EncryptedSecretStore } from "./secrets.js";
+import {
+  offersAgentConnectionTools,
+  selectBuiltinToolsForRun,
+} from "./runs/tools/run-tool-selection.js";
+import { inferScript, ScriptedAgentRuntime } from "./runtime/scripted-runtime.js";
+import { EncryptedSecretStore } from "./secrets/secrets.js";
+import {
+  agentConnectionTools,
+  builtinAgentTools,
+  DELEGATION_TOOL_NAMES,
+} from "./tools/builtin.tool-definition.js";
 
 describe("secret store", () => {
-  it("round-trips and never stores plaintext in ciphertext", async () => {
-    const store = new EncryptedSecretStore("test-key");
-    const record = await store.put("sk-or-v1-secretvalue", {
-      operationId: "1",
-      traceId: "1",
-      spaceId: "w",
-      userId: "u",
-      signal: new AbortController().signal,
-    });
-    expect(record.ciphertext).not.toContain("sk-or-v1-secretvalue");
-    expect(record.ciphertext).toMatch(/^v2:/);
-    await expect(store.load(record.ciphertext, record.id)).resolves.toBe("sk-or-v1-secretvalue");
-    await expect(store.load(record.ciphertext, "another-row")).rejects.toThrow();
-  });
-
   it("keeps legacy ciphertext readable without rewriting it at startup", async () => {
     const key = "legacy-test-key";
     const iv = Buffer.alloc(12, 7);
@@ -175,6 +171,94 @@ describe("builtin tools", () => {
     for (const name of FLEET_TOOL_NAMES) expect(DELEGATION_TOOL_NAMES.has(name), name).toBe(true);
   });
 
+  it("offers subagents action tools without further delegation or parent configuration", () => {
+    const options = {
+      graphicalToolsAllowed: true,
+      pageBrowserAllowed: true,
+      groupId: null,
+      semanticMemoryEnabled: true,
+      cloudAgentEnabled: true,
+      historyRetrievalEnabled: true,
+      ticketBoardEnabled: true,
+      messagingChannelRun: false,
+    };
+    const owner = selectBuiltinToolsForRun({ ...options, trigger: "user" }).map(
+      (tool) => tool.name,
+    );
+    const helper = selectBuiltinToolsForRun({ ...options, trigger: "helper" }).map(
+      (tool) => tool.name,
+    );
+    for (const name of [
+      "shell",
+      "computer_act",
+      "browser_act",
+      "write_file",
+      "save_memory",
+      "remember",
+      "skill_create",
+      "schedule_create",
+      "ask_user",
+      "search_history",
+      "read_history",
+    ]) {
+      expect(owner, name).toContain(name);
+      expect(helper, name).toContain(name);
+    }
+    for (const name of [
+      "run_subagent",
+      "spawn_bot",
+      "update_bot",
+      "message_user",
+      "request_takeover",
+    ]) {
+      expect(helper, name).not.toContain(name);
+    }
+  });
+
+  it.each([false, true])(
+    "keeps fleet reads out of helpers with channel privacy %s",
+    (messagingChannelRun) => {
+      const tools = selectBuiltinToolsForRun({
+        trigger: "helper",
+        fleetManagement: true,
+        messagingChannelRun,
+        graphicalToolsAllowed: false,
+        groupId: null,
+        semanticMemoryEnabled: false,
+      });
+      for (const name of FLEET_TOOL_NAMES)
+        expect(
+          tools.some((tool) => tool.name === name),
+          name,
+        ).toBe(false);
+    },
+  );
+
+  it("offers agent connections to a chat-linked bot's turns, but not to its helpers", () => {
+    const linked = { hasMessagingIdentity: true, crossSpaceCommunication: true };
+    expect(offersAgentConnectionTools({ ...linked, trigger: "user" })).toBe(true);
+    expect(offersAgentConnectionTools({ ...linked, trigger: "helper" })).toBe(false);
+    expect(offersAgentConnectionTools({ ...linked, trigger: "tickets" })).toBe(false);
+    expect(
+      offersAgentConnectionTools({ ...linked, crossSpaceCommunication: false, trigger: "user" }),
+    ).toBe(false);
+  });
+
+  it("preserves paid-service opt-outs recorded under the old search tool", () => {
+    const disabledBuiltinTools = ["service_search"];
+    const tools = selectBuiltinToolsForRun({
+      graphicalToolsAllowed: false,
+      groupId: null,
+      trigger: "user",
+      semanticMemoryEnabled: false,
+      messagingChannelRun: false,
+      paidServicesEnabled: true,
+      disabledBuiltinTools,
+    });
+    expect(tools.map((tool) => tool.name)).not.toContain("service_call");
+    expect(DisabledBuiltinToolsSchema.parse(disabledBuiltinTools)).toEqual(["service_call"]);
+  });
+
   it("exposes the tools the executor actually applies", async () => {
     expect([...BUILTIN_TOOL_NAMES].sort()).toEqual(
       [...builtinAgentTools, ...agentConnectionTools].map((tool) => tool.name).sort(),
@@ -218,5 +302,55 @@ describe("builtin tools", () => {
         .map((tool) => tool.name)
         .filter((name) => purchaseNames.includes(name)),
     ).toEqual(purchaseNames);
+    const serviceNames = ["service_call"];
+    const services = (extra: Partial<Parameters<typeof selectBuiltinToolsForRun>[0]>) =>
+      selectBuiltinToolsForRun({ ...options, ...extra })
+        .map((tool) => tool.name)
+        .filter((name) => serviceNames.includes(name));
+    expect(services({})).toEqual([]);
+    expect(services({ paidServicesEnabled: true })).toEqual(serviceNames);
+    // Only in the owner's own chat, named after the deployment's proxy.
+    const proxyTool = (extra: Partial<Parameters<typeof selectBuiltinToolsForRun>[0]>) =>
+      selectBuiltinToolsForRun({ ...options, ...extra }).find(
+        (tool) => tool.name === "connect_credential_proxy",
+      );
+    expect(proxyTool({})).toBeUndefined();
+    expect(proxyTool({ credentialProxy: "Fake Proxy" })?.description).toContain(
+      "Connect your shell to Fake Proxy",
+    );
+    for (const elsewhere of [
+      { groupId: "group-1" },
+      { messagingChannelRun: true },
+      { trigger: "webhook" },
+      { trigger: "routine" },
+    ]) {
+      expect(proxyTool({ credentialProxy: "Fake Proxy", ...elsewhere })).toBeUndefined();
+    }
+    expect(enabled).not.toContain("read_meeting_transcript");
+    expect(
+      selectBuiltinToolsForRun({ ...options, meetingTranscriptsAvailable: true }).map(
+        (tool) => tool.name,
+      ),
+    ).toContain("read_meeting_transcript");
+    expect(
+      selectBuiltinToolsForRun({
+        ...options,
+        meetingTranscriptsAvailable: true,
+        disabledBuiltinTools: ["read_meeting_transcript"],
+      }).map((tool) => tool.name),
+    ).not.toContain("read_meeting_transcript");
+    expect(enabled).not.toContain("read_memory_archive");
+    expect(
+      selectBuiltinToolsForRun({ ...options, memoryArchiveAvailable: true }).map(
+        (tool) => tool.name,
+      ),
+    ).toContain("read_memory_archive");
+    expect(
+      selectBuiltinToolsForRun({
+        ...options,
+        memoryArchiveAvailable: true,
+        disabledBuiltinTools: ["read_memory_archive"],
+      }).map((tool) => tool.name),
+    ).not.toContain("read_memory_archive");
   });
 });

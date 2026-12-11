@@ -1,223 +1,212 @@
-import { MenuView } from "@expo/ui/community/menu";
-import type { AccountSecurity, UsageSummary } from "@rakazo/contracts";
-import { accountDisplay, displayName } from "@rakazo/core";
-import * as Notifications from "expo-notifications";
+import { ph } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
+import type {
+  BillingStatus,
+  PlanLimits,
+  UsageSummary,
+  WorkspaceAppDescriptor,
+  WorkspaceAppId,
+} from "@rakazo/contracts";
+import {
+  CHANGELOG_URL,
+  enabledWorkspaceApps,
+  modelCreditsUsd,
+  parseLabs,
+  planWindowRemainingPercent,
+} from "@rakazo/contracts";
+import { accountDisplay, formatCompactCount } from "@rakazo/core";
+import { formatResetWait } from "@rakazo/i18n/billing";
 import type { Href } from "expo-router";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import type { ComponentProps } from "react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import {
-  ActivityIndicator,
-  Alert,
-  AppState,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useAccountDeletion } from "../../components/account-deletion";
-import { AppMark } from "../../components/app-mark";
-import { ApprovalModeRow, ApprovalRulesRow } from "../../components/approval-settings-rows";
-import { NameDialog } from "../../components/name-dialog";
-import { NativeActionButton } from "../../components/native-action-button";
-import { NativeSegmentedControl } from "../../components/native-segmented-control";
+import { useAccountSwitching } from "../../components/inbox/account-switching";
+import { OrganizationRowMenu } from "../../components/inbox/organization-menu";
+import { ServerRowMenu } from "../../components/inbox/server-menu";
+import { NativeActionButton } from "../../components/native/native-action-button";
+import { NativeSymbol } from "../../components/native/native-symbol";
+import {
+  ApprovalModeRow,
+  ApprovalRulesRow,
+} from "../../components/settings/approval-settings-rows";
 import {
   SettingsGroup,
-  SettingsLabel,
   SettingsRow,
-  SettingsSwitch,
   useStackedSettings,
-} from "../../components/settings-group";
-import { createAccountNameEditor } from "../../lib/account-name-editor";
-import type { MobileMe } from "../../lib/api";
+} from "../../components/settings/settings-group";
+import { SpendingLimitRow, useSpendingStatus } from "../../components/settings/spending-limit-row";
+import { AppMark } from "../../components/ui/app-mark";
+import { RowMenu } from "../../components/ui/row-menu";
+import { currentApiBase, rpc } from "../../lib/api/api";
+import { displaySavedServer } from "../../lib/api/endpoint";
+import type { MobileMe } from "../../lib/api/mobile-types";
+import { savedServers } from "../../lib/api/saved-servers";
 import {
-  currentApiBase,
-  fetchAccountSecurity,
-  loadSessionToken,
-  passwordResetCapabilities,
-  rpc,
-  selectedSpaceId,
-  signOut,
-  updateAccountName,
-} from "../../lib/api";
-import { formatUpdateLabel, getAppVersionInfo } from "../../lib/app-version";
+  accountSwitchActions,
+  addAccountAction,
+  otherAccounts,
+  showsServerRow,
+} from "../../lib/api/server-menu";
 import {
-  getCachedAppearancePreference,
-  mobileTokens,
-  setAppearancePreference,
-} from "../../lib/appearance";
-import { useApprovalSettings } from "../../lib/approval-settings";
-import { archivedChatCounts, loadArchivedChats } from "../../lib/archived-chats";
-import { replaceWithSignIn } from "../../lib/auth-routing";
-import { dateLocaleForUi, useI18n } from "../../lib/i18n";
-import type { LiveNotificationSettings } from "../../lib/live-notifications";
+  currentSessionAccount,
+  parkedAccounts,
+  subscribeParkedAccounts,
+} from "../../lib/api/server-sessions";
+import { errorText } from "../../lib/api/user-error";
+import { signOut } from "../../lib/auth/api-auth";
+import { replaceWithSignIn } from "../../lib/auth/auth-routing";
+import { selfHosted, showSelfHostedSupport } from "../../lib/billing/self-hosted-support";
+import { endCallBeforeSessionEnd } from "../../lib/calls/call-session";
+import { appUsageSupported } from "../../lib/devices/app-usage";
+import { dateLocaleForUi, useUiLocale } from "../../lib/i18n/i18n";
+import { useSideInsets } from "../../lib/layout/side-insets";
+import { native, useMobileTokens, useThemedStyles } from "../../lib/native/native";
+import { WORKSPACE_APP_META } from "../../lib/navigation/workspace-apps";
+import { formatUpdateLabel, getAppVersionInfo } from "../../lib/platform/app-version";
+import { openExternalUrl } from "../../lib/platform/open-url";
+import { openWriteReview, writeReviewUrl } from "../../lib/platform/store-review";
+import { openStoreListing, useStoreUpdateAvailable } from "../../lib/platform/store-update";
+import { useSave } from "../../lib/query/query";
+import { ACCOUNT_SETTINGS } from "../../lib/query/settings-target";
+import { useApprovalSettings } from "../../lib/settings/approval-settings";
 import {
-  canPostPromotedNotifications,
-  DEFAULT_LIVE_NOTIFICATION_SETTINGS,
-  getLiveNotificationSettings,
-  hasLiveUpdateSettings,
-  openLiveNotificationSettings,
-  openPromotedNotificationSettings,
-  setLiveNotificationSettings,
-} from "../../lib/live-notifications";
-import { native, useResolvedAppearance, useThemedStyles } from "../../lib/native";
-import type { MobilePasskey } from "../../lib/passkey";
-import {
-  addPasskey,
-  deletePasskey,
-  listPasskeys,
-  passkeysAvailable,
-  renamePasskey,
-} from "../../lib/passkey";
-import { registerPushToken } from "../../lib/push";
-import { createQueuedSave } from "../../lib/queued-save";
-import {
-  getCachedRemoteImagesEnabled,
-  setRemoteImagesPreference,
-  subscribeRemoteImages,
-} from "../../lib/remote-images-preference";
-import {
-  getCachedResponseStreamingEnabled,
-  setResponseStreamingPreference,
-  subscribeResponseStreaming,
-} from "../../lib/response-streaming";
-import { promptSectionName } from "../../lib/section-name-prompt";
-import { isSettingsLink, openFromSettingsSheet } from "../../lib/settings-sheet";
-import { ACCOUNT_SETTINGS } from "../../lib/settings-target";
-import { useSideInsets } from "../../lib/side-insets";
-import { continueWithSso } from "../../lib/sso";
-import {
-  loadTrustedLinkSites,
-  removeTrustedLinkSite,
-  useTrustedLinkSites,
-} from "../../lib/trusted-link-sites";
-import { UI_LOCALE_LABELS } from "../../lib/ui-locale";
-import { errorText } from "../../lib/user-error";
+  isSettingsReturnPath,
+  openFromSettings,
+  useRestoreSpaces,
+} from "../../lib/settings/back-to-settings";
+import { createSettingsPageStyles } from "../../lib/settings/settings-page-styles";
+import { isSettingsLink, openFromSettingsSheet } from "../../lib/settings/settings-sheet";
+import { activeOrganization, useOrganizations } from "../../lib/spaces/organizations";
+import { confirmUnsentSendLoss } from "../../lib/thread/send/unsent-send-warning";
 
+const ACCOUNT_SETTINGS_ACTION = "account-settings";
+
+type Icon = Pick<ComponentProps<typeof NativeSymbol>, "ios" | "android">;
+type SettingsLink = { title: string; href: Href; icon: Icon };
+
+/** The settings hub: the account, then shortcuts, settings and admin, each one row deep. */
 export default function Account() {
+  useRestoreSpaces();
   const sideInsets = useSideInsets();
-  const { t, locale } = useI18n();
+  const { t } = useLingui();
+  const locale = useUiLocale();
   const router = useRouter();
+  const tokens = useMobileTokens();
   const { focus } = useLocalSearchParams<{ focus?: string }>();
   const [me, setMe] = useState<MobileMe | null>(null);
-  const account = accountDisplay(me ?? {}, t("Your account"));
-  const [nameDialogOpen, setNameDialogOpen] = useState(false);
-  const [nameDraft, setNameDraft] = useState("");
-  const [namePending, setNamePending] = useState(false);
-  const [nameError, setNameError] = useState<string | null>(null);
-  const currentName = account.label === me?.email ? "" : displayName(me?.name, "");
-
-  const nameSaving = useRef(false);
-  const nameSaveVersion = useRef(0);
-  const { saveName, editName, closeNameDialog } = createAccountNameEditor({
-    currentName,
-    pending: nameSaving,
-    saveVersion: nameSaveVersion,
-    Platform,
-    Alert,
-    t,
-    errorText,
-    updateAccountName,
-    refresh: () => rpc("me"),
-    onSaved: (name) => setMe((current) => (current ? { ...current, name } : current)),
-    onRefreshed: setMe,
-    setNameDraft,
-    setNamePending,
-    setNameError,
-    setNameDialogOpen,
-  });
-
-  const [security, setSecurity] = useState<AccountSecurity | null>(null);
-  const canChangePassword = security?.hasPassword && security.passwordChangeEnabled !== false;
-  const deletion = useAccountDeletion({ onSecurity: setSecurity });
-  const { run: securityAction } = deletion;
+  const parked = useSyncExternalStore(subscribeParkedAccounts, parkedAccounts);
+  const current = currentApiBase();
+  const servers = savedServers();
+  const signedIn = useSyncExternalStore(subscribeParkedAccounts, () =>
+    currentSessionAccount(current),
+  );
+  const others = otherAccounts(current, signedIn, parked);
+  const severalAccounts = others.length > 0;
+  // A switch lands in the other account's inbox; this page showed the previous one.
+  const accountSwitching = useAccountSwitching(current, signedIn, () => router.dismissTo("/"));
+  const account = accountDisplay(me ?? {}, t`Your account`);
   const [signingOut, setSigningOut] = useState(false);
-  const pending = deletion.pending || signingOut;
-  const [notifications, setNotifications] = useState<LiveNotificationSettings>(
-    DEFAULT_LIVE_NOTIFICATION_SETTINGS,
-  );
-  const [notificationsReady, setNotificationsReady] = useState(Platform.OS !== "android");
-  const notificationQueue = useRef<ReturnType<
-    typeof createQueuedSave<LiveNotificationSettings>
-  > | null>(null);
-  const [notificationPermission, setNotificationPermission] = useState<string | null>(null);
-  const [notificationError, setNotificationError] = useState<string | null>(null);
+  // Held from the tap, so a second tap while the unsent-message check runs starts nothing.
+  const signOutStarted = useRef(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
-  const [passkeys, setPasskeys] = useState<MobilePasskey[] | null>(null);
-  const [passkeyPending, setPasskeyPending] = useState(false);
-  const [passkeyError, setPasskeyError] = useState<string | null>(null);
-  const [passkeyLoadError, setPasskeyLoadError] = useState<string | null>(null);
-  // A failed load keeps the section, with Add and a retry, instead of hiding it.
-  const loadPasskeys = useCallback(async () => {
-    setPasskeyLoadError(null);
-    try {
-      setPasskeys(await listPasskeys());
-    } catch (err) {
-      setPasskeys((current) => current ?? []);
-      setPasskeyLoadError(errorText(err, t("Could not continue")));
-    }
-  }, [t]);
-  const colorScheme = useResolvedAppearance();
-  const trustedSites = useTrustedLinkSites();
-  const [archivedCount, setArchivedCount] = useState(0);
-  // A list that fails to refresh keeps its last count, so a passing error doesn't hide the row.
-  const archivedCounts = useRef({ bots: 0, groups: 0 });
   const [usage, setUsage] = useState<UsageSummary | null>(null);
-  const appearance = getCachedAppearancePreference();
-  const streamReplies = useSyncExternalStore(
-    subscribeResponseStreaming,
-    getCachedResponseStreamingEnabled,
-    () => false,
-  );
-  const loadRemoteImages = useSyncExternalStore(
-    subscribeRemoteImages,
-    getCachedRemoteImagesEnabled,
-    () => false,
-  );
-  const loadRemoteImagesLabel = t("Load web images automatically");
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const stackOptions = useStackedSettings();
+  // Subscription allowances and a credit balance show only for members who have them.
+  const [plans, setPlans] = useState<PlanLimits[]>([]);
+  const [creditsUsd, setCreditsUsd] = useState<number | null>(null);
+  const [planUsage, setPlanUsage] = useState<BillingStatus["planUsage"]>();
+  const [planEnding, setPlanEnding] = useState(false);
+  const [media, setMedia] = useState<BillingStatus["media"]>();
+  // Messaging appears only on servers that have a chat app connected, as on web.
+  const [messagingEnabled, setMessagingEnabled] = useState(false);
+  const stacked = useStackedSettings();
   const styles = useThemedStyles(createAccountStyles);
   const versionInfo = getAppVersionInfo();
-  const updateLabel = formatUpdateLabel(versionInfo.update, t);
+  const updateLabel = formatUpdateLabel(versionInfo.update);
   const versionAccessibility = [versionInfo.nativeLabel, updateLabel].filter(Boolean).join(". ");
+  const storeUpdateAvailable = useStoreUpdateAvailable();
   const approvals = useApprovalSettings(ACCOUNT_SETTINGS);
-  const settingsLink = ({ title, href }: { title: string; href: Extract<Href, string> }) => (
+  const spending = useSpendingStatus();
+  const organizations = useOrganizations().data;
+
+  const icon = ({ ios, android }: Icon) => (
+    <NativeSymbol ios={ios} android={android} color={tokens.mutedForeground} />
+  );
+  const settingsLink = ({ title, href, icon: glyph }: SettingsLink) => (
     <SettingsRow
-      key={href}
+      key={typeof href === "string" ? href : href.pathname}
       accessibilityRole="button"
       chevron="right"
-      disabled={pending}
-      // Artifacts lives on the root stack, so it closes the sheet before opening.
-      onPress={() =>
-        isSettingsLink(href) ? router.push(href) : openFromSettingsSheet(router, href)
-      }
+      disabled={signingOut}
+      leading={icon(glyph)}
+      onPress={() => {
+        if (isSettingsReturnPath(href)) {
+          openFromSettings(router, { pathname: href }, "/account");
+        } else if (typeof href === "string" && isSettingsLink(href)) {
+          router.push(href);
+        } else {
+          openFromSettingsSheet(router, href);
+        }
+      }}
       title={title}
     />
   );
 
+  // Read on every visit, so a name changed on the Account page shows on return.
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      void rpc("me")
+        .then((next) => {
+          if (active) setMe(next);
+        })
+        .catch(() => undefined);
+      return () => {
+        active = false;
+      };
+    }, []),
+  );
+
   useEffect(() => {
-    void rpc("me")
-      .then(setMe)
-      .catch(() => undefined);
     void rpc("usage/summary")
       .then(setUsage)
       .catch(() => undefined);
-    if (Platform.OS === "android") {
-      void getLiveNotificationSettings()
-        .then(setNotifications)
-        .catch(() => undefined)
-        .finally(() => setNotificationsReady(true));
-    }
+    void rpc("usage/limits", { includeUnavailable: true })
+      .then(setPlans)
+      .catch(() => undefined);
+    void rpc("billing/status")
+      .then((status) => {
+        setPlanUsage(status.planUsage);
+        setPlanEnding(status.cancelAtPeriodEnd);
+        setCreditsUsd(status.planUsage ? null : modelCreditsUsd(status));
+        setMedia(status.media);
+      })
+      .catch(() => undefined);
   }, []);
+
+  // Checked on every visit, so a failed check never hides Messaging for good.
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      void rpc("messaging/status")
+        .then((status) => {
+          if (active) setMessagingEnabled(status.enabled);
+        })
+        .catch(() => undefined);
+      return () => {
+        active = false;
+      };
+    }, []),
+  );
 
   const count = new Intl.NumberFormat(dateLocaleForUi(locale));
   const usd = new Intl.NumberFormat(dateLocaleForUi(locale), {
     style: "currency",
     currency: "USD",
   });
-  const tokens = (value: number | null | undefined) => (value == null ? "—" : count.format(value));
+  const tokenCount = (value: number | null | undefined) =>
+    value == null ? "—" : formatCompactCount(value, dateLocaleForUi(locale));
   const cost = (value: number | null | undefined) =>
     value == null
       ? undefined
@@ -226,19 +215,98 @@ export default function Account() {
         : usd.format(value);
   const usageBlock = (
     <SettingsRow
+      key="usage"
       accessible
-      title={t("Usage")}
+      title={t`Usage`}
       detail={
         usage
-          ? t("{runs} runs, {tokens} tokens", {
-              runs: count.format(usage.runs),
-              tokens: tokens(usage.totalTokens),
-            })
+          ? t`${ph({ runs: count.format(usage.runs) })} runs, ${ph({ tokens: tokenCount(usage.totalTokens) })} tokens`
           : undefined
       }
       value={cost(usage?.costUsd)}
     />
   );
+  const planReset = planUsage ? formatResetWait(planUsage.resetsAt) : "";
+  const creditsRow = planUsage ? (
+    <SettingsRow
+      key="credits"
+      accessible
+      title={t`AI usage`}
+      detail={
+        !planReset
+          ? undefined
+          : planEnding
+            ? t`Ends in ${ph({ reset: planReset })}`
+            : t`Resets in ${ph({ reset: planReset })}`
+      }
+      value={t`${ph({ percent: Math.round(planUsage.usedPercent) })}% used`}
+    />
+  ) : creditsUsd !== null ? (
+    <SettingsRow
+      key="credits"
+      accessible
+      title={t`Credits`}
+      value={t`${ph({ amount: usd.format(creditsUsd) })} left`}
+    />
+  ) : null;
+  const mediaRow = media ? (
+    <SettingsRow
+      key="media"
+      accessible
+      title={t`Images and video`}
+      value={t`${ph({ left: usd.format(media.leftCents / 100) })} of ${ph({ limit: usd.format(media.limitCents / 100) })} left`}
+    />
+  ) : null;
+  const refreshPlan = useSave({
+    target: ACCOUNT_SETTINGS,
+    save: async (credentialId: string, send) => {
+      setPlans(
+        await send("usage/limits", { refresh: true, credentialId, includeUnavailable: true }),
+      );
+    },
+  });
+  const period = { session: t`Session`, week: t`Weekly`, month: t`Monthly` };
+  const planGroups = plans.map((plan) => {
+    const refreshingThis = refreshPlan.pending && refreshPlan.input === plan.credentialId;
+    const failedThis = Boolean(refreshPlan.error && refreshPlan.input === plan.credentialId);
+    const footer = failedThis
+      ? t`Could not refresh allowance.`
+      : plan.status === "stale"
+        ? t`Showing last reading`
+        : undefined;
+    return (
+      <SettingsGroup
+        key={plan.credentialId}
+        label={plan.label === plan.name ? plan.name : `${plan.name} · ${plan.label}`}
+        footer={footer}
+      >
+        {plan.windows.length ? (
+          plan.windows.map((window) => {
+            const reset = formatResetWait(window.resetsAt);
+            const remaining = Math.round(planWindowRemainingPercent(window));
+            return (
+              <SettingsRow
+                key={window.period}
+                accessible
+                title={period[window.period]}
+                detail={reset ? t`Resets in ${ph({ reset })}` : undefined}
+                value={t`${ph({ remaining })}% left`}
+              />
+            );
+          })
+        ) : (
+          <SettingsRow key="unavailable" accessible title={t`Allowance unavailable right now.`} />
+        )}
+        <SettingsRow
+          key="refresh"
+          accessibilityRole="button"
+          disabled={refreshPlan.pending}
+          title={refreshingThis ? t`Refreshing…` : t`Refresh`}
+          onPress={() => refreshPlan.run(plan.credentialId)}
+        />
+      </SettingsGroup>
+    );
+  });
   const usageModels = usage?.models?.length ? (
     <SettingsGroup>
       {usage.models.map((row) => (
@@ -246,468 +314,322 @@ export default function Account() {
           key={`${row.provider}:${row.model}`}
           accessible
           title={row.model}
-          detail={`${row.provider}, ${t("{calls} calls, {tokens} tokens", {
-            calls: count.format(row.modelCalls),
-            tokens: tokens(row.totalTokens),
-          })}`}
+          detail={`${row.provider}, ${t`${ph({ calls: count.format(row.modelCalls) })} calls, ${ph({ tokens: tokenCount(row.totalTokens) })} tokens`}`}
           value={cost(row.costUsd)}
         />
       ))}
     </SettingsGroup>
   ) : null;
 
-  useFocusEffect(
-    useCallback(() => {
-      let active = true;
-      void loadArchivedChats().then((loaded) => {
-        if (!active) return;
-        archivedCounts.current = archivedChatCounts(archivedCounts.current, loaded);
-        setArchivedCount(archivedCounts.current.bots + archivedCounts.current.groups);
-      });
-      return () => {
-        active = false;
-      };
-    }, []),
-  );
-
-  useFocusEffect(
-    useCallback(() => {
-      void loadTrustedLinkSites().catch(() => undefined);
-    }, []),
-  );
-
-  // Granting notifications in system settings leaves this screen mounted, so the
-  // row would keep saying blocked until the app comes back to the foreground.
-  useFocusEffect(
-    useCallback(() => {
-      if (Platform.OS !== "android") return;
-      let active = true;
-      const read = () => {
-        void Notifications.getPermissionsAsync()
-          .then((permission) => {
-            if (active) setNotificationPermission(permission.status);
-          })
-          .catch(() => undefined);
-      };
-      read();
-      const subscription = AppState.addEventListener("change", (state) => {
-        if (state === "active") read();
-      });
-      return () => {
-        active = false;
-        subscription.remove();
-      };
-    }, []),
-  );
-
   async function handleSignOut() {
+    // Never alongside a switch, which is parking and adopting sessions.
+    if (signOutStarted.current || !accountSwitching.canAct()) return;
+    signOutStarted.current = true;
+    if (!(await confirmUnsentSendLoss("sign-out"))) {
+      signOutStarted.current = false;
+      return;
+    }
     setSigningOut(true);
     setSignOutError(null);
     try {
-      await signOut();
+      // Hang up while the session still exists, so the server records the call's end.
+      await endCallBeforeSessionEnd();
+      await signOut({ allAccounts: severalAccounts });
       replaceWithSignIn();
     } catch (err) {
-      setSignOutError(errorText(err, t("Could not sign out")));
+      setSignOutError(errorText(err, t`Could not sign out`));
       setSigningOut(false);
+      signOutStarted.current = false;
     }
   }
 
-  function updateNotifications(next: LiveNotificationSettings) {
-    notificationQueue.current ??= createQueuedSave(notifications, {
-      onChange: setNotifications,
-      equals: (a, b) =>
-        a.liveConnection === b.liveConnection &&
-        a.messages === b.messages &&
-        a.scheduledTasks === b.scheduledTasks &&
-        a.needsAttention === b.needsAttention,
-      save: async (settings) => {
-        await setLiveNotificationSettings(
-          settings,
-          currentApiBase(),
-          await loadSessionToken(),
-          selectedSpaceId() ?? "",
-        );
-      },
-      onSaved: async (settings) => {
-        if (settings.liveConnection && !(await canPostPromotedNotifications())) {
-          await openPromotedNotificationSettings();
-        }
-        await registerPushToken();
-      },
-      onError: (cause) =>
-        setNotificationError(errorText(cause, t("Could not update notifications"))),
-    });
-    setNotificationError(null);
-    notificationQueue.current.update(next);
-  }
-
-  useEffect(() => {
-    void fetchAccountSecurity()
-      .then(setSecurity)
-      .catch(() => undefined);
-    void passwordResetCapabilities()
-      .then(async (capabilities) => {
-        if (await passkeysAvailable(capabilities)) await loadPasskeys();
-      })
-      .catch(() => undefined);
-  }, [loadPasskeys]);
-
-  async function passkeyAction(run: () => Promise<unknown>) {
-    setPasskeyPending(true);
-    setPasskeyError(null);
-    try {
-      await run();
-      await loadPasskeys();
-    } catch (err) {
-      setPasskeyError(errorText(err, t("Could not continue")));
-    } finally {
-      setPasskeyPending(false);
-    }
-  }
-
-  function passkeyMenuAction(passkey: MobilePasskey, name: string, action: string) {
-    if (action === "rename") {
-      promptSectionName({
-        title: t("Rename"),
-        cancelLabel: t("Cancel"),
-        submitLabel: t("Save"),
-        defaultValue: passkey.name ?? undefined,
-        onSubmit: (next) => void passkeyAction(() => renamePasskey(passkey.id, next)),
-      });
-    } else if (action === "delete") {
-      Alert.alert(t("Delete {name}?", { name }), undefined, [
-        { text: t("Cancel"), style: "cancel" },
-        {
-          text: t("Delete"),
-          style: "destructive",
-          onPress: () => void passkeyAction(() => deletePasskey(passkey.id)),
-        },
-      ]);
-    }
-  }
-
-  function removeTrustedSite(site: string) {
-    void removeTrustedLinkSite(site).catch((cause: unknown) =>
-      Alert.alert(t("Could not continue"), errorText(cause, t("Try again."))),
-    );
-  }
+  const shortcuts: SettingsLink[] = [
+    {
+      title: t`Integrations`,
+      href: "/integrations",
+      icon: { ios: "puzzlepiece.extension", android: "extension-puzzle-outline" },
+    },
+    {
+      title: t`Skills`,
+      href: "/skills",
+      icon: { ios: "scroll", android: "document-text-outline" },
+    },
+    {
+      title: t`Artifacts`,
+      href: "/artifacts",
+      icon: { ios: "folder", android: "folder-outline" },
+    },
+    {
+      title: t`Pages shared with you`,
+      href: "/shared-pages",
+      icon: { ios: "doc.on.doc", android: "documents-outline" },
+    },
+    ...enabledWorkspaceApps(me?.labs).map((app: WorkspaceAppDescriptor) => {
+      const meta = WORKSPACE_APP_META[app.id as WorkspaceAppId];
+      return {
+        title: meta.label(),
+        href: app.mobilePath as Href,
+        icon: { ios: meta.ios, android: meta.android },
+      };
+    }),
+  ];
 
   return (
     <SafeAreaView edges={["bottom"]} style={styles.screen}>
       <ScrollView
         style={sideInsets}
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={[styles.content, stackOptions && styles.compactContent]}
+        contentContainerStyle={[styles.content, stacked && styles.compactContent]}
         contentInsetAdjustmentBehavior="automatic"
       >
         {focus === "usage" ? (
           <>
-            <SettingsGroup>{usageBlock}</SettingsGroup>
+            <SettingsGroup>
+              {usageBlock}
+              {creditsRow}
+              {mediaRow}
+            </SettingsGroup>
+            {planGroups}
             {usageModels}
           </>
         ) : null}
         <SettingsGroup>
-          <SettingsRow
-            accessibilityRole="button"
-            accessibilityLabel={t("Edit name")}
-            accessibilityValue={{
-              text:
-                me?.email && account.label !== me.email
-                  ? `${account.label}, ${me.email}`
-                  : account.label,
-            }}
-            chevron="right"
-            disabled={!me}
-            detail={me?.email && account.label !== me.email ? me.email : undefined}
-            prominent
-            title={account.label}
-            dimmed={namePending}
-            onPress={editName}
-          />
-          {focus !== "usage" ? usageBlock : null}
-        </SettingsGroup>
-
-        {(security?.sso && !security.ssoLinked) || canChangePassword ? (
-          <SettingsGroup>
-            {security?.sso && !security.ssoLinked ? (
-              <SettingsRow
-                accessibilityRole="button"
-                chevron="right"
-                disabled={pending}
-                dimmed={pending}
-                title={t("Link SSO")}
-                onPress={() =>
-                  void securityAction(async () => {
-                    if (await continueWithSso("link")) setSecurity(await fetchAccountSecurity());
-                  })
-                }
-              />
-            ) : null}
-            {canChangePassword ? (
-              <SettingsRow
-                accessibilityRole="button"
-                chevron="right"
-                onPress={() => router.push("/change-password")}
-                title={t("Change password")}
-              />
-            ) : null}
-          </SettingsGroup>
-        ) : null}
-
-        {passkeys ? (
-          <SettingsGroup accessibilityLabel={t("Passkeys")} label={t("Passkeys")}>
-            {passkeys.map((passkey) => {
-              const name = passkey.name ?? t("Passkey");
-              const created = passkey.createdAt ? new Date(passkey.createdAt) : null;
-              return (
-                <MenuView
-                  key={passkey.id}
-                  actions={[
-                    // Alert.prompt, which renames, exists only on iOS.
-                    ...(Platform.OS === "ios" ? [{ id: "rename", title: t("Rename") }] : []),
-                    { id: "delete", title: t("Delete"), attributes: { destructive: true } },
-                  ]}
-                  colorScheme={colorScheme}
-                  onPressAction={(event) =>
-                    passkeyMenuAction(passkey, name, event.nativeEvent.event)
-                  }
-                  title={name}
-                >
-                  <SettingsRow
-                    accessible
-                    accessibilityRole="button"
-                    detail={
-                      created && !Number.isNaN(created.getTime())
-                        ? created.toLocaleDateString(dateLocaleForUi(locale), {
-                            dateStyle: "medium",
-                          })
-                        : undefined
-                    }
-                    dimmed={passkeyPending}
-                    title={name}
-                  />
-                </MenuView>
-              );
-            })}
-            <SettingsRow
-              accessibilityRole="button"
-              disabled={passkeyPending}
-              dimmed={passkeyPending}
-              onPress={() => void passkeyAction(addPasskey)}
-              title={t("Add passkey")}
-            />
-            {passkeyLoadError ? (
-              <>
-                <Text accessibilityRole="alert" style={styles.error}>
-                  {passkeyLoadError}
-                </Text>
-                <SettingsRow
-                  accessibilityRole="button"
-                  onPress={() => void loadPasskeys()}
-                  title={t("Retry")}
-                />
-              </>
-            ) : null}
-            {passkeyError ? (
-              <Text accessibilityRole="alert" style={styles.error}>
-                {passkeyError}
-              </Text>
-            ) : null}
-          </SettingsGroup>
-        ) : null}
-
-        {trustedSites.length > 0 ? (
-          <SettingsGroup accessibilityLabel={t("Trusted sites")} label={t("Trusted sites")}>
-            {trustedSites.map((site) => (
-              <MenuView
-                key={site}
-                actions={[{ id: "remove", title: t("Remove"), attributes: { destructive: true } }]}
-                colorScheme={colorScheme}
-                onPressAction={() => removeTrustedSite(site)}
-                title={site}
-              >
-                <SettingsRow accessible accessibilityRole="button" title={site} />
-              </MenuView>
-            ))}
-          </SettingsGroup>
-        ) : null}
-
-        <View accessibilityLabel={t("Appearance")} style={styles.section}>
-          <SettingsLabel>{t("Appearance")}</SettingsLabel>
-          <NativeSegmentedControl
-            accessibilityLabel={t("Appearance")}
-            onChange={(value) => void setAppearancePreference(value)}
-            options={[
-              { value: "system", label: t("System") },
-              { value: "light", label: t("Light") },
-              { value: "dark", label: t("Dark") },
+          <RowMenu
+            key="profile"
+            actions={[
+              { id: ACCOUNT_SETTINGS_ACTION, title: t`Account settings`, image: "gearshape" },
+              ...(others.length > 0
+                ? [
+                    {
+                      id: "accounts",
+                      title: "",
+                      displayInline: true,
+                      subactions: accountSwitchActions(others),
+                    },
+                  ]
+                : []),
+              addAccountAction(t`Add account…`),
             ]}
-            value={appearance}
-          />
-        </View>
-
-        <SettingsGroup>
-          <SettingsRow
-            accessibilityRole="button"
-            accessibilityLabel={t("Language")}
-            accessibilityValue={{ text: UI_LOCALE_LABELS[locale] }}
-            chevron="right"
-            onPress={() => router.push("/language")}
-            title={t("Language")}
-            value={UI_LOCALE_LABELS[locale]}
-          />
-        </SettingsGroup>
-
-        {Platform.OS === "android" ? (
-          <SettingsGroup accessibilityLabel={t("Notifications")} label={t("Notifications")}>
-            {notificationPermission === "denied" ? (
-              <SettingsRow
-                accessibilityRole="button"
-                detail={t("Android blocked notifications.")}
-                onPress={() => void openLiveNotificationSettings()}
-                title={t("Notifications")}
-              />
-            ) : null}
-            <SettingsSwitch
-              label={t("Live working status")}
-              value={notifications.liveConnection}
-              disabled={!notificationsReady}
-              onChange={(liveConnection) =>
-                void updateNotifications({ ...notifications, liveConnection })
-              }
-            />
-            <SettingsSwitch
-              label={t("Agent messages")}
-              detail={t("Replies and completed work")}
-              value={notifications.messages}
-              disabled={!notificationsReady}
-              onChange={(messages) => void updateNotifications({ ...notifications, messages })}
-            />
-            <SettingsSwitch
-              label={t("Scheduled tasks")}
-              value={notifications.scheduledTasks}
-              disabled={!notificationsReady}
-              onChange={(scheduledTasks) =>
-                void updateNotifications({ ...notifications, scheduledTasks })
-              }
-            />
-            <SettingsSwitch
-              label={t("Needs attention")}
-              detail={t("Questions, approvals, takeover")}
-              value={notifications.needsAttention}
-              disabled={!notificationsReady}
-              onChange={(needsAttention) =>
-                void updateNotifications({ ...notifications, needsAttention })
-              }
-            />
-            {hasLiveUpdateSettings() ? (
-              <SettingsRow
-                accessibilityRole="button"
-                onPress={() => void openPromotedNotificationSettings()}
-                title={t("Live update settings")}
-              />
-            ) : null}
+            onAction={(action) => {
+              if (signOutStarted.current || !accountSwitching.canAct()) return;
+              if (action === ACCOUNT_SETTINGS_ACTION) router.push("/profile");
+              else accountSwitching.onAccountAction(action);
+            }}
+          >
             <SettingsRow
+              accessible
               accessibilityRole="button"
-              onPress={() => void openLiveNotificationSettings()}
-              title={t("Notification settings")}
+              accessibilityLabel={t`${ph({ name: account.label })}: account settings, switch or add accounts`}
+              chevron="down"
+              detail={me?.email && account.label !== me.email ? me.email : undefined}
+              dimmed={accountSwitching.switching}
+              prominent
+              title={account.label}
             />
-            {notificationError ? <Text style={styles.error}>{notificationError}</Text> : null}
-          </SettingsGroup>
-        ) : null}
+          </RowMenu>
+          {focus !== "usage" ? usageBlock : null}
+          {focus !== "usage" ? creditsRow : null}
+        </SettingsGroup>
+        {focus !== "usage" ? planGroups : null}
+
+        <SettingsGroup>{shortcuts.map(settingsLink)}</SettingsGroup>
 
         <SettingsGroup>
-          {me?.billingEnabled ? (
-            <SettingsRow
-              title={t("Billing")}
-              chevron="right"
-              onPress={() => router.push("/billing")}
-            />
-          ) : null}
-          {(
-            [
-              ...(me?.ticketBoardEnabled ? [{ title: t("Board"), href: "/board" } as const] : []),
-              { title: t("Artifacts"), href: "/artifacts" },
-              { title: t("Models"), href: "/models" },
-              { title: t("Voice"), href: "/voice" },
-            ] as const
-          ).map(settingsLink)}
-          <ApprovalModeRow key="approvals" approvals={approvals} disabled={pending} />
+          {[
+            {
+              title: t`General`,
+              href: "/general",
+              icon: { ios: "gearshape", android: "settings-outline" },
+            } as const,
+            {
+              title: t`Models`,
+              href: "/models",
+              icon: { ios: "cpu", android: "hardware-chip-outline" },
+            } as const,
+          ].map(settingsLink)}
+          <ApprovalModeRow
+            key="approvals"
+            approvals={approvals}
+            disabled={signingOut}
+            leading={icon({ ios: "checkmark.shield", android: "shield-checkmark-outline" })}
+          />
           {approvals.ruleCount ? (
             <ApprovalRulesRow
               key="approval-rules"
               count={approvals.ruleCount}
-              disabled={pending}
+              disabled={signingOut}
+              leading={icon({ ios: "list.bullet", android: "list-outline" })}
               onPress={() => router.push("/approvals")}
             />
           ) : null}
-          {(
-            [
-              { title: t("Vault"), href: "/vault" },
-              ...(me?.paymentWalletProvider
-                ? [{ title: t("Wallet"), href: "/wallet" } as const]
-                : []),
-              { title: t("Integrations"), href: "/integrations" },
-              { title: t("Skills"), href: "/skills" },
-              { title: t("Messaging"), href: "/messaging" },
-              { title: t("AI data sharing"), href: "/ai-data-sharing" },
-            ] as const
-          ).map(settingsLink)}
+          {settingsLink({
+            title: t`Vault`,
+            href: "/vault",
+            icon: { ios: "key", android: "key-outline" },
+          })}
+          {me?.paymentWalletProvider
+            ? settingsLink({
+                title: t`Wallet`,
+                href: "/wallet",
+                icon: { ios: "wallet.pass", android: "wallet-outline" },
+              })
+            : null}
+          {spending?.shown ? (
+            <SpendingLimitRow
+              key="spending-limit"
+              status={spending}
+              disabled={signingOut}
+              leading={icon({ ios: "dollarsign.circle", android: "cash-outline" })}
+            />
+          ) : null}
+          {settingsLink({
+            title: t`Computers`,
+            href: "/computers",
+            icon: { ios: "desktopcomputer", android: "desktop-outline" },
+          })}
+          {appUsageSupported
+            ? settingsLink({
+                title: t`This phone`,
+                href: "/this-phone",
+                icon: { ios: "iphone", android: "phone-portrait-outline" },
+              })
+            : null}
         </SettingsGroup>
+
+        <SettingsGroup>
+          {organizations ? (
+            <OrganizationRowMenu
+              key="organization"
+              list={organizations}
+              onCreate={() => openFromSettingsSheet(router, "/new-organization")}
+              onSettings={() => router.push("/organization")}
+            >
+              <SettingsRow
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={t`Organization`}
+                accessibilityValue={{ text: activeOrganization(organizations)?.name }}
+                chevron="down"
+                leading={icon({ ios: "building.2", android: "business-outline" })}
+                title={t`Organization`}
+                value={activeOrganization(organizations)?.name}
+              />
+            </OrganizationRowMenu>
+          ) : null}
+          {settingsLink({
+            title: t`Spaces`,
+            href: "/spaces",
+            icon: { ios: "square.stack", android: "layers-outline" },
+          })}
+          {showsServerRow(current, servers) ? (
+            <ServerRowMenu
+              key="server"
+              current={current}
+              servers={servers}
+              switchLock={accountSwitching}
+              disabled={signingOut}
+              onAddServer={() =>
+                openFromSettingsSheet(router, { pathname: "/server", params: { mode: "add" } })
+              }
+              onSwitched={() => router.dismissTo("/")}
+            >
+              <SettingsRow
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={t`Server`}
+                accessibilityValue={{ text: displaySavedServer(current) }}
+                chevron="down"
+                dimmed={accountSwitching.switching}
+                disabled={signingOut}
+                leading={icon({ ios: "server.rack", android: "server-outline" })}
+                title={t`Server`}
+                value={displaySavedServer(current)}
+              />
+            </ServerRowMenu>
+          ) : null}
+        </SettingsGroup>
+
+        <SettingsGroup>
+          {[
+            {
+              title: t`Memory`,
+              href: "/memory",
+              icon: { ios: "brain", android: { material: "brain" } },
+            } as const,
+            {
+              title: t`Voice`,
+              href: "/voice",
+              icon: { ios: "speaker.wave.2", android: "volume-high-outline" },
+            } as const,
+            ...(messagingEnabled
+              ? [
+                  {
+                    title: t`Messaging`,
+                    href: "/messaging",
+                    icon: { ios: "message", android: "chatbubble-outline" },
+                  } as const,
+                ]
+              : []),
+          ].map(settingsLink)}
+        </SettingsGroup>
+
+        {me?.billingEnabled || parseLabs(me?.labsAvailable).length ? (
+          <SettingsGroup>
+            {me?.billingEnabled
+              ? settingsLink({
+                  title: t`Billing`,
+                  href: "/billing",
+                  icon: { ios: "creditcard", android: "card-outline" },
+                })
+              : null}
+            {parseLabs(me?.labsAvailable).length
+              ? settingsLink({
+                  title: t`Labs`,
+                  href: "/labs",
+                  icon: { ios: "flask", android: "flask-outline" },
+                })
+              : null}
+          </SettingsGroup>
+        ) : null}
 
         <SettingsGroup>
           <SettingsRow
             accessibilityRole="button"
-            accessibilityLabel={t("Advanced")}
-            accessibilityState={{ expanded: advancedOpen }}
-            chevron={advancedOpen ? "down" : "right"}
-            onPress={() => setAdvancedOpen((open) => !open)}
-            title={t("Advanced")}
+            leading={icon({ ios: "clock.arrow.circlepath", android: "time-outline" })}
+            title={t`Changelog`}
+            onPress={() => void openExternalUrl(CHANGELOG_URL)}
           />
-          {advancedOpen ? (
-            <SettingsSwitch
-              label={t("Stream replies")}
-              value={streamReplies}
-              onChange={(checked) => void setResponseStreamingPreference(checked ? "on" : "off")}
+          {selfHosted() ? (
+            <SettingsRow
+              accessibilityRole="button"
+              leading={icon({ ios: "heart", android: "heart-outline" })}
+              title={t`Support Rakazo`}
+              onPress={showSelfHostedSupport}
             />
           ) : null}
-          {advancedOpen ? (
-            <SettingsSwitch
-              label={loadRemoteImagesLabel}
-              value={loadRemoteImages}
-              onChange={(checked) => void setRemoteImagesPreference(checked ? "on" : "off")}
+          {writeReviewUrl() ? (
+            <SettingsRow
+              accessibilityRole="button"
+              leading={icon({ ios: "star", android: "star-outline" })}
+              title={t`Rate Rakazo`}
+              onPress={openWriteReview}
             />
           ) : null}
         </SettingsGroup>
 
         <View style={styles.section}>
           <NativeActionButton
-            disabled={pending}
+            disabled={signingOut}
             fill
-            label={t("Sign out")}
+            label={severalAccounts ? t`Sign out of all accounts` : t`Sign out`}
             onPress={() => void handleSignOut()}
             prominence="secondary"
           />
-          <SettingsGroup>
-            {signOutError ? (
-              <Text accessibilityRole="alert" style={styles.error}>
-                {signOutError}
-              </Text>
-            ) : null}
-          </SettingsGroup>
+          {signOutError ? (
+            <Text accessibilityRole="alert" style={styles.error}>
+              {signOutError}
+            </Text>
+          ) : null}
         </View>
-
-        {archivedCount > 0 ? (
-          <SettingsGroup>
-            <SettingsRow
-              accessibilityRole="button"
-              chevron="right"
-              onPress={() => router.push("/archived-bots")}
-              title={t("Archived")}
-              value={String(archivedCount)}
-            />
-          </SettingsGroup>
-        ) : null}
 
         <View style={styles.about}>
           <AppMark />
@@ -723,65 +645,24 @@ export default function Account() {
               {updateLabel ? <Text style={styles.versionLine}>{updateLabel}</Text> : null}
             </View>
           ) : null}
-        </View>
-
-        <SettingsGroup>
-          <SettingsRow
-            accessibilityRole="button"
-            destructive
-            dimmed={pending}
-            disabled={pending}
-            onPress={() => void deletion.request()}
-            title={t("Delete account")}
-            trailing={
-              pending ? <ActivityIndicator color={mobileTokens().destructive} /> : undefined
-            }
-          />
-          {deletion.error ? (
-            <Text accessibilityRole="alert" style={styles.error}>
-              {deletion.error}
-            </Text>
+          {storeUpdateAvailable ? (
+            <NativeActionButton
+              label={t`Update`}
+              onPress={openStoreListing}
+              prominence="secondary"
+              size="compact"
+              style={styles.updateButton}
+            />
           ) : null}
-        </SettingsGroup>
+        </View>
       </ScrollView>
-      {nameDialogOpen ? (
-        <NameDialog
-          draft={nameDraft}
-          error={nameError}
-          saving={namePending}
-          onChange={(value) => {
-            setNameDraft(value);
-            setNameError(null);
-          }}
-          onSave={(value) => void saveName(value)}
-          onClose={closeNameDialog}
-        />
-      ) : null}
-      {deletion.dialog}
     </SafeAreaView>
   );
 }
 
 function createAccountStyles() {
-  const tokens = mobileTokens();
   return StyleSheet.create({
-    screen: {
-      flex: 1,
-      backgroundColor: native.groupedPage,
-    },
-    content: {
-      flexGrow: 1,
-      paddingHorizontal: 16,
-      paddingTop: 16,
-      paddingBottom: 32,
-      gap: 28,
-    },
-    compactContent: {
-      paddingHorizontal: 8,
-    },
-    section: {
-      gap: 7,
-    },
+    ...createSettingsPageStyles(),
     about: {
       alignItems: "center",
       gap: 16,
@@ -791,16 +672,13 @@ function createAccountStyles() {
     versionFooter: {
       alignItems: "center",
     },
+    updateButton: {
+      alignSelf: "center",
+    },
     versionLine: {
       color: native.secondaryLabel,
       fontSize: 13,
       textAlign: "center",
-    },
-    error: {
-      color: tokens.destructive,
-      fontSize: 15,
-      paddingHorizontal: 16,
-      paddingVertical: 10,
     },
   });
 }

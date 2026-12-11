@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { serve } from "@hono/node-server";
+import { ThinkingLevelSchema } from "@rakazo/contracts";
 import { loadRootEnv } from "@rakazo/core/node/load-root-env";
-import { computerTestSandbox } from "../computer-test-config.js";
+import { computerTestSandbox } from "../computers/computer-test-config.js";
 import { FLOWS } from "../flows/index.js";
+import { validateFlowLimits } from "../flows/limits.js";
 import type { FlowResult } from "../flows/runner.js";
 import { disposableDatabaseEnv, startPostgres } from "./postgres.js";
 
@@ -20,12 +22,17 @@ const { values } = parseArgs({
     model: { type: "string", default: "openai/gpt-6-luna" },
     "user-model": { type: "string", default: "anthropic/claude-haiku-5.5" },
     "judge-model": { type: "string", default: "anthropic/claude-haiku-5.5" },
+    thinking: { type: "string" },
     "deadline-min": { type: "string", default: "45" },
     "max-turns": { type: "string", default: "20" },
     "spend-cap-usd": { type: "string", default: "10" },
     output: { type: "string", default: "test-report/flows" },
+    session: { type: "string" },
+    "end-session": { type: "boolean", default: false },
   },
 });
+
+const SESSION_ACCOUNT = "flow-session@example.test";
 
 async function main() {
   if (values.list) {
@@ -43,6 +50,13 @@ async function main() {
   for (const key of [sandbox.apiKeyEnv, "OPENROUTER_API_KEY"].filter(Boolean) as string[]) {
     if (!process.env[key]) throw new Error(`${key} is required for pnpm test:flows`);
   }
+  // Checked before the database, computer and models start: a limit the CLI cannot parse must
+  // stop the run, not silently disable the deadline, turn and spend caps as NaN.
+  const deadlineMin = Number(values["deadline-min"]);
+  const maxUserTurns = Number(values["max-turns"]);
+  const spendCapUsd = Number(values["spend-cap-usd"]);
+  validateFlowLimits({ deadlineMin, maxUserTurns, spendCapUsd });
+  const thinkingLevel = values.thinking ? ThinkingLevelSchema.parse(values.thinking) : undefined;
   const startedAt = new Date();
   const outputDir = path.resolve(
     values.output,
@@ -56,8 +70,15 @@ async function main() {
     console.log(stamped);
   };
 
-  // This CLI owns a disposable database; it never touches an inherited one.
-  const dataDir = mkdtempSync(path.join(tmpdir(), "rakazo-flows-"));
+  // A session keeps its database and data folder between runs so they share one computer.
+  if (values.session && !process.env.CI_POSTGRES_URL?.trim())
+    throw new Error("--session needs CI_POSTGRES_URL: a database that outlives the run");
+  if (values["end-session"] && !values.session) throw new Error("--end-session needs --session");
+  // Otherwise this CLI owns a disposable database; it never touches an inherited one.
+  const dataDir = values.session
+    ? path.resolve(values.session, "data")
+    : mkdtempSync(path.join(tmpdir(), "rakazo-flows-"));
+  mkdirSync(dataDir, { recursive: true });
   const database = await startPostgres();
   let stop: (() => Promise<void>) | undefined;
   let closeSupervisor: (() => Promise<void>) | undefined;
@@ -131,17 +152,12 @@ async function main() {
     }
     // Import after generation; the app's barrel exports load Prisma.
     const { createApp } = await import("@rakazo/api/app");
-    const { runFlow } = await import("../flows/runner.js");
+    const { endFlowSession, runFlow } = await import("../flows/runner.js");
     const handles = await createApp({
       databaseUrl: process.env.DATABASE_URL!,
       dataDir,
       sandboxProvider: sandbox.provider,
       agentRuntime: "pi",
-      e2bApiKey: process.env.E2B_API_KEY,
-      novitaApiKey: process.env.NOVITA_API_KEY,
-      sandboxTemplate: process.env.SANDBOX_TEMPLATE,
-      boatApiKey: process.env.BOAT_API_KEY,
-      boatApiUrl: process.env.BOAT_API_URL,
       wakeupDriver: "memory",
     });
     stop = handles.stop;
@@ -149,6 +165,10 @@ async function main() {
       where: { id: "default" },
       data: { defaultModelProvider: "openrouter", defaultModelId: values.model },
     });
+    if (values["end-session"]) {
+      await endFlowSession(handles, sandbox.provider, SESSION_ACCOUNT, log);
+      return;
+    }
     const harnessModel = (id: string) => ({
       provider: "openrouter",
       id,
@@ -156,22 +176,25 @@ async function main() {
       maxTokens: 8192,
     });
     log(
-      `flow ${flow.id} on ${sandbox.provider}, bot ${values.model}, user ${values["user-model"]}`,
+      `flow ${flow.id} on ${sandbox.provider}, bot ${values.model}${thinkingLevel ? ` (${thinkingLevel})` : ""}, user ${values["user-model"]}`,
     );
     const result = await runFlow(handles, flow, {
       sandboxKind: sandbox.provider,
       userModel: harnessModel(values["user-model"]!),
       judgeModel: harnessModel(values["judge-model"]!),
-      deadlineMs: Number(values["deadline-min"]) * 60_000,
-      maxUserTurns: Number(values["max-turns"]),
-      spendCapUsd: Number(values["spend-cap-usd"]),
+      deadlineMs: deadlineMin * 60_000,
+      maxUserTurns,
+      spendCapUsd,
       log,
+      ...(thinkingLevel ? { thinkingLevel } : {}),
       framesDir: path.join(outputDir, "frames"),
+      ...(values.session ? { sessionAccount: SESSION_ACCOUNT } : {}),
     });
     const report = {
       startedAt: startedAt.toISOString(),
       sandbox: sandbox.provider,
       botModel: values.model,
+      thinkingLevel: thinkingLevel ?? null,
       userModel: values["user-model"],
       judgeModel: values["judge-model"],
       ...result,
@@ -192,7 +215,7 @@ async function main() {
     await stop?.().catch(() => undefined);
     await closeSupervisor?.();
     await database.stop().catch(() => undefined);
-    rmSync(dataDir, { recursive: true, force: true });
+    if (!values.session) rmSync(dataDir, { recursive: true, force: true });
   }
 }
 
@@ -242,7 +265,7 @@ function markdownReport(report: FlowResult & { sandbox: string; botModel?: strin
     "## Runs",
     ...report.runs.map(
       (run) =>
-        `- ${run.routine ? "routine" : run.trigger}: ${run.status}, ${run.botMessages} bot messages${run.error ? ` (${run.error})` : ""}`,
+        `- ${run.routine ? "routine" : run.trigger}: ${run.status}, ${run.inputs} inputs, ${run.botMessages} bot messages${run.tools.length ? `, tools ${run.tools.join(" ")}` : ""}${run.error ? ` (${run.error})` : ""}`,
     ),
     ...report.routines.map(
       (routine) =>

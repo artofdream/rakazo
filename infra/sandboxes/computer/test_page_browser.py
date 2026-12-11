@@ -1,9 +1,12 @@
 """Offline tests for the page browser: the agent-browser wrapper and the saved-login, card and pay-token steps."""
 import importlib.machinery
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -142,7 +145,12 @@ class FakeAgentBrowser:
         if command[:2] == ["is", "enabled"]:
             return {"enabled": command[2].lstrip("@") not in self.disabled}
         if name == "get" and command[1] == "box":
-            return self.boxes.get(command[2].lstrip("@"), {})
+            box = self.boxes.get(command[2].lstrip("@"), {})
+            # A list is the box as scrolling moves it: each read takes the next, and the last one stays.
+            if isinstance(box, list):
+                self.boxes[command[2].lstrip("@")] = box[1:] or box
+                return box[0]
+            return box
         if name == "get" and command[1] == "attr" and command[3] == "aria-disabled":
             return {"value": self.aria_disabled.get(command[2].lstrip("@"))}
         if name == "get" and command[1] == "attr":
@@ -227,6 +235,72 @@ class SnapshotTest(unittest.TestCase):
         self.assertNotIn("•", text)
         self.assertNotIn("value", next(el for el in result["elements"] if el["ref"] == "e3"))
         self.assertEqual(next(el for el in result["elements"] if el["ref"] == "e7")["value"], "checked")
+
+    def test_never_shows_which_option_a_saved_login_chose(self):
+        # The page reports the chosen option's value and label for a dropdown a saved login filled.
+        tree = PAGE.replace('- checkbox "Agree"', '- textbox "Region" [ref=e20]: France\n- checkbox "Agree"')
+        with patch.object(secrets, "filled_choices") as frames:
+            result, _ = self.snapshot(FakeAgentBrowser(tree=tree, state={"choices": ["fr", "France"]}))
+        # No dropdown in a frame shows a choice, so the frames are not read.
+        frames.assert_not_called()
+        self.assertIn('- combobox "Country" [expanded=false, ref=e4] options: "Choose", "France"\n', result["tree"])
+        self.assertNotIn("(selected)", result["tree"])
+        country = next(el for el in result["elements"] if el["ref"] == "e4")
+        self.assertNotIn("value", country)
+        self.assertEqual(country["options"], [{"label": "Choose", "value": "Choose"},
+                                              {"label": "France", "value": "France"}])
+        # Only dropdowns: a text box holding the same text still shows it.
+        self.assertEqual(next(el for el in result["elements"] if el["ref"] == "e20")["value"], "France")
+        # Past the options a snapshot lists, the chosen one is not added back.
+        options = "".join(f'  - option "Year {n}" [{"selected, " if n == 432 else ""}ref=e{n + 10}]\n'
+                          for n in range(1, 1501))
+        result, _ = self.snapshot(FakeAgentBrowser(tree=f'- combobox "Year" [ref=e1]: Year 432\n{options}',
+                                                   state={"choices": ["Year 432"]}))
+        self.assertNotIn("Year 432", json.dumps(result))
+        self.assertEqual(len(result["elements"][0]["options"]), 100)
+
+    def test_reads_frame_dropdowns_through_page_secrets_and_hides_them_when_it_cannot(self):
+        tree = PAGE.replace('  - button "Frame button" [ref=e10]\n', '  - button "Frame button" [ref=e10]\n'
+                            '  - combobox "Code" [ref=e30]: UK (+44)\n'
+                            '    - option "US (+1)" [ref=e31]\n    - option "UK (+44)" [selected, ref=e32]\n')
+        for found, hidden in (({"+44", "UK (+44)"}, True), (set(), False), (OSError("no CDP"), True)):
+            with self.subTest(found=found), patch.object(secrets, "filled_choices", **(
+                    {"side_effect": found} if isinstance(found, Exception) else {"return_value": found})):
+                result, _ = self.snapshot(FakeAgentBrowser(tree=tree))
+            code = next(el for el in result["elements"] if el["ref"] == "e30")
+            self.assertEqual("value" not in code, hidden)
+            self.assertEqual(any(option.get("selected") for option in code["options"]), not hidden)
+            # The page's own dropdown is read from the page, whatever happens in its frames.
+            self.assertIn("France (selected)", result["tree"].replace('"', ""))
+
+    def test_reads_saved_choices_in_every_frame(self):
+        frames = [("top", "F1", None), ("top", "F2", "F1"), ("oopif", "F3", "F2")]
+        answers = {"top": [["fr", "France"], None], "oopif": [["+44", "UK (+44)", ""]]}
+        client = type("Client", (), {"close": lambda self: None})()
+        with patch.object(secrets, "connect", return_value=client), \
+                patch.object(secrets, "attach", return_value="top"), \
+                patch.object(secrets, "all_frames", return_value=frames), \
+                patch.object(secrets, "world_in", side_effect=[1, 2, 3]) as world_in, \
+                patch.object(secrets, "eval_json", side_effect=lambda c, session, expr, context_id: answers[session].pop(0)):
+            self.assertEqual(RealFilledChoices(9222, "tab-1"), {"fr", "France", "+44", "UK (+44)"})
+        self.assertEqual([call.args[1:] for call in world_in.call_args_list],
+                         [("top", "F1"), ("top", "F2"), ("oopif", "F3")])
+
+    def test_a_frame_walk_past_its_cap_is_not_taken_as_every_frame(self):
+        children = {"top": [f"s{n}" for n in range(40)]}
+
+        class Client:
+            def call(self, method, params=None, session_id=None):
+                return {"frameTree": {"frame": {"id": f"F-{session_id}"}}}
+
+            def frame_sessions(self, session):
+                return children.get(session, [])
+        with patch.object(secrets, "auto_attach", side_effect=lambda client, session: children.get(session, [])[:32]):
+            self.assertEqual(len(secrets.all_frames(Client(), "top")), 32)
+            with self.assertRaisesRegex(RuntimeError, "too many frames"):
+                secrets.all_frames(Client(), "top", complete=True)
+            children["top"] = children["top"][:5]
+            self.assertEqual(len(secrets.all_frames(Client(), "top", complete=True)), 6)
 
     def test_leaves_payment_frames_out_and_points_to_fill_card(self):
         result, _ = self.snapshot()
@@ -469,6 +543,510 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(latest, (now - 20) / 1000)
 
 
+class FakePurchases:
+    """The tab's purchase checks: a control's box carries what a click on it would buy, under "pay"."""
+
+    host = "shop.example.test"
+    shows = None
+    on_desktop = None
+    offscreen = set()
+    fails = False
+
+    def __init__(self, port, target):
+        if FakePurchases.fails:
+            raise RuntimeError("CDP unavailable")
+
+    def close(self):
+        pass
+
+    def site(self):
+        return FakePurchases.host
+
+    def where(self):
+        return {"url": "https://shop.example.test/pay", "title": "Pay"}
+
+    def click(self, box, scrolled):
+        # A box below a 713-pixel viewport is out of view, and once scrolled to, what the page shows decides.
+        if box.get("ref") in FakePurchases.offscreen or box.get("y", 0) >= 713:
+            if not scrolled:
+                raise helper.Offscreen()
+            if box.get("y", 0) >= 713:
+                return FakePurchases.shows
+        return box.get("pay")
+
+    def signals(self, enter, deadline=float("inf"), frames=True):
+        return FakePurchases.shows
+
+    def signals_or_ask(self, enter):
+        return FakePurchases.shows
+
+    def desktop(self, args):
+        return FakePurchases.on_desktop
+
+
+RealPurchases = helper.Purchases
+
+
+RealFilledChoices = secrets.filled_choices
+
+
+def setUpModule():
+    helper.Purchases = FakePurchases
+    secrets.filled_choices = lambda port, target: set()
+
+
+def tearDownModule():
+    helper.Purchases = RealPurchases
+    secrets.filled_choices = RealFilledChoices
+
+
+PAY = {"reason": "final_step", "label": "Pay $5", "amount": "$5", "amountFrom": "button"}
+
+
+def pays(browser, ref="e8", purchase=PAY):
+    browser.boxes[ref] = {"ref": ref, "x": 0, "y": 0, "width": 10, "height": 10, "pay": purchase}
+    return browser
+
+
+class PurchaseTest(unittest.TestCase):
+    def setUp(self):
+        closed = patch.object(helper, "browser_closed", return_value=False)
+        closed.start()
+        self.addCleanup(closed.stop)
+        FakePurchases.host, FakePurchases.shows, FakePurchases.on_desktop = "shop.example.test", None, None
+        FakePurchases.offscreen, FakePurchases.fails = set(), False
+
+    def act(self, actions, browser):
+        with patch.object(helper.time, "sleep"), patch.object(helper, "QUIET_SECONDS", 0.0):
+            return page(browser).act(actions)
+
+    def test_a_click_that_completes_a_purchase_is_refused_unless_the_user_approved_it(self):
+        browser = pays(FakeAgentBrowser())
+        result = self.act([{"kind": "click", "ref": "e8"}], browser)
+        self.assertEqual(result["error"], helper.PURCHASE_REFUSED)
+        self.assertEqual(result["purchase"], {**PAY, "site": "shop.example.test"})
+        self.assertEqual((result["ok"], result["completed"], result["uncertain"]), (False, 0, False))
+        self.assertEqual(browser.actions(), [])
+
+    def test_an_approved_purchase_click_is_pressed_only_on_the_site_it_was_approved_for(self):
+        approved = {"kind": "click", "ref": "e8", "approved": True, "label": "Pay $5", "amount": "$5"}
+        browser = pays(FakeAgentBrowser())
+        self.assertTrue(self.act([{**approved, "site": "shop.example.test"}], browser)["ok"])
+        self.assertEqual(browser.actions(), [["click", "@e8"]])
+        browser = pays(FakeAgentBrowser())
+        self.assertEqual(self.act([{**approved, "site": "other.example.test"}], browser)["error"],
+                         helper.PURCHASE_REFUSED)
+        self.assertEqual(browser.actions(), [])
+
+    def test_an_approved_click_is_refused_when_the_button_or_total_is_not_what_the_user_saw(self):
+        for changed in ({"label": "Pay $50"}, {"amount": "$50"}):
+            browser = pays(FakeAgentBrowser())
+            step = {"kind": "click", "ref": "e8", "approved": True, "site": "shop.example.test",
+                    "label": "Pay $5", "amount": "$5", **changed}
+            with self.subTest(changed=changed):
+                self.assertEqual(self.act([step], browser)["error"], helper.PURCHASE_CHANGED)
+                self.assertEqual(browser.actions(), [])
+        # Invisible characters and spacing are not a change.
+        browser = pays(FakeAgentBrowser())
+        step = {"kind": "click", "ref": "e8", "approved": True, "site": "shop.example.test",
+                "label": "Pay\u200b  $5", "amount": "$5"}
+        self.assertTrue(self.act([step], browser)["ok"])
+
+    def test_an_approved_click_is_refused_when_the_page_total_changed(self):
+        approved = {"kind": "click", "ref": "e8", "approved": True, "site": "shop.example.test",
+                    "label": "Pay $5", "amount": "$5"}
+        # The card showed no separate total and the page now shows one; then a total that grew.
+        for shown_total, page_total in (("", "$250"), ("$250", "$900")):
+            browser = pays(FakeAgentBrowser(), "e8", {**PAY, "total": page_total})
+            with self.subTest(shown=shown_total, page=page_total):
+                self.assertEqual(self.act([{**approved, "total": shown_total}], browser)["error"],
+                                 helper.PURCHASE_CHANGED)
+        browser = pays(FakeAgentBrowser(), "e8", {**PAY, "total": "$250"})
+        self.assertTrue(self.act([{**approved, "total": "$250"}], browser)["ok"])
+        # An API that sends no total is not held to one.
+        self.assertTrue(self.act([approved], pays(FakeAgentBrowser(), "e8", {**PAY, "total": "$9"}))["ok"])
+
+    def test_ambiguous_prices_never_authorize_a_purchase(self):
+        for key in ("amount", "total"):
+            buying = {**PAY, key: "?"}
+            step = {"approved": True, "site": "shop.example.test", **buying}
+            result = helper.purchase_refusal(step, "shop.example.test", buying, 0)
+            self.assertFalse(result["ok"])
+            self.assertNotIn("purchase", result)
+            self.assertIn("manually", result["error"])
+
+    def test_an_earlier_click_runs_and_the_purchase_click_after_it_is_refused(self):
+        browser = pays(FakeAgentBrowser())
+        result = self.act([{"kind": "fill", "ref": "e2", "text": "Grace"}, {"kind": "click", "ref": "e8"}], browser)
+        self.assertEqual((result["completed"], result["error"]), (1, helper.PURCHASE_REFUSED))
+        self.assertEqual(browser.actions(), [["fill", "@e2", "Grace"]])
+
+    def test_a_click_inside_a_frame_asks_whenever_the_page_shows_a_payment(self):
+        browser = FakeAgentBrowser()
+        FakePurchases.shows = {**PAY, "reason": "payment_page"}
+        self.assertEqual(self.act([{"kind": "click", "ref": "e10"}], browser)["error"], helper.PURCHASE_REFUSED)
+        self.assertEqual(browser.actions(), [])
+        FakePurchases.shows = None
+        self.assertTrue(self.act([{"kind": "click", "ref": "e10"}], FakeAgentBrowser())["ok"])
+
+    def test_a_page_that_cannot_be_read_refuses_the_click_with_the_card_for_an_unknown_page(self):
+        FakePurchases.fails = True
+        browser = FakeAgentBrowser()
+        result = self.act([{"kind": "click", "ref": "e8"}], browser)
+        self.assertEqual(result["purchase"], {**helper.UNREADABLE_PURCHASE, "site": ""})
+        self.assertEqual(browser.actions(), [])
+        # The user allowed that card: the click goes ahead.
+        step = {"kind": "click", "ref": "e8", "approved": True, "site": "", "label": "", "amount": ""}
+        self.assertTrue(self.act([step], FakeAgentBrowser())["ok"])
+
+    def test_a_control_out_of_view_is_scrolled_to_before_it_is_checked(self):
+        browser = pays(FakeAgentBrowser())
+        FakePurchases.offscreen = {"e8"}
+        self.assertEqual(self.act([{"kind": "click", "ref": "e8"}], browser)["error"], helper.PURCHASE_REFUSED)
+        self.assertEqual(browser.actions(), [["scrollintoview", "@e8"]])
+
+    def test_a_smooth_scroll_is_checked_where_it_stops_not_where_it_starts(self):
+        browser = FakeAgentBrowser()
+        note = {"ref": "e8", "x": 10, "width": 40, "height": 20}
+        browser.boxes["e8"] = [{**note, "y": y} for y in (1500, 1500, 900, 400, 100, 100)]
+        FakePurchases.shows = {**PAY, "reason": "payment_page", "label": "Pay using Gift Card"}
+        with patch.object(helper.time, "sleep"):
+            result = page(browser).purchase_check({"actions": [{"kind": "click", "ref": "e8"}]})
+        self.assertIsNone(result["purchase"])
+        self.assertEqual(browser.actions(), [["scrollintoview", "@e8"]])
+
+    def test_a_control_still_out_of_view_after_scrolling_asks_what_the_page_shows(self):
+        browser = FakeAgentBrowser()
+        browser.boxes["e8"] = {"ref": "e8", "x": 10, "y": 1500, "width": 40, "height": 20}
+        FakePurchases.shows = PAY
+        with patch.object(helper.time, "sleep"):
+            result = page(browser).purchase_check({"actions": [{"kind": "click", "ref": "e8"}]})
+        self.assertEqual(result["purchase"]["label"], PAY["label"])
+
+    def test_purchase_check_names_the_clicks_that_would_buy_and_presses_nothing(self):
+        browser = pays(FakeAgentBrowser(), "e7")
+        result = page(browser).purchase_check({"actions": [
+            {"kind": "fill", "ref": "e2", "text": "x"}, {"kind": "click", "ref": "e8"},
+            {"kind": "click", "ref": "e7"}, {"kind": "click", "ref": "e99"}]})
+        self.assertEqual(result, {"ok": True, "site": "shop.example.test", "url": "https://shop.example.test/pay",
+                                  "title": "Pay", "purchase": {
+            "steps": [2], "label": "Pay $5", "amount": "$5", "amountFrom": "button", "reason": "final_step"}})
+        self.assertEqual(browser.actions(), [])
+
+    def test_purchase_check_reports_the_page_total_beside_a_button_amount(self):
+        browser = pays(FakeAgentBrowser(), "e7", {**PAY, "total": "$10"})
+        result = page(browser).purchase_check({"actions": [{"kind": "click", "ref": "e7"}]})
+        self.assertEqual(result["purchase"]["amount"], "$5")
+        self.assertEqual(result["purchase"]["total"], "$10")
+
+    def test_purchase_check_passes_on_the_order_lines_the_page_lists(self):
+        items = [{"name": "Bananas \u00d7 6", "amount": "$3.00"}, {"name": "Delivery", "amount": "$6.00"}]
+        browser = pays(FakeAgentBrowser(), "e7", {**PAY, "items": items})
+        result = page(browser).purchase_check({"actions": [{"kind": "click", "ref": "e7"}]})
+        self.assertEqual(result["purchase"]["items"], items)
+        # A page that lists none sends none, as before.
+        browser = pays(FakeAgentBrowser(), "e7", {**PAY, "items": []})
+        self.assertNotIn("items", page(browser).purchase_check({"actions": [{"kind": "click", "ref": "e7"}]})["purchase"])
+
+    def test_one_card_approves_one_purchase_click_of_a_batch(self):
+        browser = pays(pays(FakeAgentBrowser(), "e7"), "e8")
+        result = page(browser).purchase_check({"actions": [{"kind": "click", "ref": "e7"}, {"kind": "click", "ref": "e8"}]})
+        self.assertEqual(result["purchase"]["steps"], [0])
+
+    def test_purchase_check_for_the_screen_asks_the_page(self):
+        FakePurchases.on_desktop = {**PAY, "reason": "payment_page"}
+        result = page(FakeAgentBrowser()).purchase_check({"desktop": True, "enter": True})
+        self.assertEqual(result["purchase"]["steps"], [])
+        self.assertEqual(result["purchase"]["reason"], "payment_page")
+        FakePurchases.on_desktop = None
+        self.assertIsNone(page(FakeAgentBrowser()).purchase_check({"desktop": True})["purchase"])
+
+    def test_an_approval_applies_only_to_a_click_with_its_site(self):
+        for step in ({"kind": "fill", "ref": "e2", "text": "x", "approved": True, "site": "a"},
+                     {"kind": "click", "ref": "e8", "approved": True},
+                     {"kind": "click", "ref": "e8", "approved": "yes", "site": "a"},
+                     {"kind": "click", "ref": "e8", "label": "Pay"},
+                     {"kind": "click", "ref": "e8", "approved": True, "site": "a", "amount": 5}):
+            with self.subTest(step=step), self.assertRaisesRegex(RuntimeError, "approv"):
+                helper.validate_actions([step])
+
+    def test_a_purchase_check_with_no_browser_finds_nothing_and_one_that_cannot_list_tabs_fails(self):
+        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), patch.object(helper, "browser_closed", return_value=True), \
+                patch("builtins.print") as printed:
+            helper.run(["rakazo-page-browser", "purchase_check", '{"desktop": true}'])
+        self.assertEqual(json.loads(printed.call_args.args[0])["purchase"], None)
+        # A browser that is running but slow to answer is a failed check, which asks.
+        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), patch.object(helper, "browser_closed", return_value=False), \
+                patch.object(helper, "wait_for_cdp", side_effect=RuntimeError("CDP not ready on port 1: timed out")), \
+                patch("builtins.print") as printed:
+            helper.run(["rakazo-page-browser", "purchase_check", '{"desktop": true}'])
+        self.assertEqual(json.loads(printed.call_args.args[0])["ok"], False)
+        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), patch.object(helper, "wait_for_cdp"), \
+                patch.object(helper, "page_tabs", side_effect=RuntimeError("tab list too large")), \
+                patch("builtins.print") as printed:
+            helper.run(["rakazo-page-browser", "purchase_check", '{"desktop": true}'])
+        self.assertEqual(json.loads(printed.call_args.args[0])["ok"], False)
+
+    def test_a_purchase_check_leaves_the_tabs_alone(self):
+        listing = [{"type": "page", "id": "tab-1", "url": "https://shop.example.test/pay"}]
+        browser = FakeAgentBrowser()
+        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), patch.object(helper, "wait_for_cdp"), \
+                patch.object(helper, "http_get_json", return_value=listing), \
+                patch.object(helper, "AgentBrowser", return_value=browser), \
+                patch.object(browser, "use_tab", create=True), \
+                patch.object(helper, "Tabs") as tabs, patch("builtins.print") as printed:
+            helper.run(["rakazo-page-browser", "purchase_check", '{"desktop": true}'])
+        tabs.assert_not_called()
+        self.assertEqual(json.loads(printed.call_args.args[0])["ok"], True)
+
+    def test_a_check_of_screen_presses_never_waits_on_agent_browser(self):
+        listing = [{"type": "page", "id": "tab-1", "url": "https://shop.example.test/item"}]
+        for args, used in (('{"desktop": true, "enter": true}', False),
+                           ('{"actions": [{"kind": "click", "ref": "e7"}]}', True)):
+            browser = FakeAgentBrowser()
+            with self.subTest(args=args), patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), \
+                    patch.object(helper, "wait_for_cdp"), patch.object(helper, "http_get_json", return_value=listing), \
+                    patch.object(helper, "AgentBrowser", return_value=browser), \
+                    patch.object(browser, "use_tab", create=True, side_effect=RuntimeError(helper.NO_ANSWER)) as use_tab, \
+                    patch("builtins.print") as printed:
+                helper.run(["rakazo-page-browser", "purchase_check", args])
+            self.assertEqual(use_tab.called, used)
+            self.assertEqual(json.loads(printed.call_args.args[0])["ok"], not used)
+
+    def check_that_fails(self, dialog):
+        """What a purchase check that could not read the page answers, with `dialog` open on it."""
+        listing = [{"type": "page", "id": "tab-1", "url": "https://shop.example.test/pay"}]
+        browser = FakeAgentBrowser()
+        browser.dialog = dialog
+        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), patch.object(helper, "wait_for_cdp"), \
+                patch.object(helper, "http_get_json", return_value=listing), \
+                patch.object(helper, "AgentBrowser", return_value=browser), \
+                patch.object(browser, "use_tab", create=True) as use_tab, \
+                patch.object(helper.PageBrowser, "purchase_check", side_effect=RuntimeError("page gone")), \
+                patch("builtins.print") as printed:
+            helper.run(["rakazo-page-browser", "purchase_check", '{"desktop": true}'])
+        return json.loads(printed.call_args.args[0]), use_tab, browser
+
+    def test_a_check_that_cannot_read_the_page_because_a_dialog_is_open_names_its_type(self):
+        # Every type is reported as it is; the adapter decides which ones a press may answer.
+        for kind in ("alert", "beforeunload", "confirm", "prompt"):
+            with self.subTest(kind=kind):
+                result, use_tab, browser = self.check_that_fails({"type": kind, "message": "Sure?"})
+                self.assertEqual(result, {"ok": True, "url": "", "title": "", "site": "", "purchase": None,
+                                          "dialog": kind})
+                # On the tab the check read, and the dialog is left for the press to answer.
+                use_tab.assert_called_once_with("tab-1")
+                self.assertIsNotNone(browser.dialog)
+                self.assertNotIn(["dialog", "dismiss"], browser.sent)
+
+    def test_a_check_that_cannot_read_the_page_with_no_dialog_known_to_be_open_fails(self):
+        result, _, _ = self.check_that_fails(None)
+        self.assertEqual((result["ok"], result["error"]), (False, "page gone"))
+        self.assertNotIn("dialog", result)
+        # agent-browser that cannot answer about dialogs leaves the check failed.
+        with patch.object(FakeAgentBrowser, "answer", side_effect=helper.AbError("gone")):
+            result, _, _ = self.check_that_fails({"type": "confirm", "message": "Sure?"})
+        self.assertEqual(result["ok"], False)
+
+    def test_an_unreadable_page_in_a_check_that_ran_names_an_open_dialog_and_its_type(self):
+        FakePurchases.on_desktop = dict(helper.UNREADABLE_PURCHASE)
+        browser = FakeAgentBrowser()
+        with patch.object(browser, "use_tab", create=True):
+            self.assertEqual(page(browser).purchase_check({"desktop": True})["purchase"]["reason"], "unreadable")
+            browser.dialog = {"type": "confirm", "message": "Leave?"}
+            self.assertEqual(page(browser).purchase_check({"desktop": True}),
+                             {"ok": True, "url": "", "title": "", "site": "", "purchase": None, "dialog": "confirm"})
+        # A readable check never asks agent-browser about dialogs: a slow one must not hold it up.
+        FakePurchases.on_desktop = None
+        browser = FakeAgentBrowser()
+        with patch.object(browser, "use_tab", create=True) as use_tab:
+            page(browser).purchase_check({"desktop": True})
+        use_tab.assert_not_called()
+        self.assertNotIn(["dialog", "status"], browser.sent)
+
+    def test_a_purchase_check_with_no_page_or_a_browser_page_showing_finds_nothing_to_buy(self):
+        for listing in ([], [{"type": "page", "id": "newtab", "url": "chrome://newtab/"}]):
+            with self.subTest(listing=listing), patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), \
+                    patch.object(helper, "wait_for_cdp"), patch.object(helper, "http_get_json", return_value=listing), \
+                    patch("builtins.print") as printed:
+                self.assertEqual(helper.run(["rakazo-page-browser", "purchase_check", '{"desktop": true}']), 0)
+            self.assertEqual(json.loads(printed.call_args.args[0]),
+                             {"ok": True, "site": "", "purchase": None, "url": listing[0]["url"] if listing else "",
+                              "title": ""})
+
+
+class PurchaseSiteTest(unittest.TestCase):
+    """The world a check starts in, while the tab may be replacing its document."""
+
+    GONE = RuntimeError("Runtime.evaluate failed: {'code': -32000, 'message': 'Cannot find context with specified id'}")
+
+    def site(self, worlds):
+        """What site() answers, or raises, when world_in answers `worlds` in turn."""
+        found = object.__new__(RealPurchases)
+        found.client, found.session = Mock(), "page"
+        with patch.object(secrets, "main_frame", return_value={"id": "top"}), \
+                patch.object(secrets, "world_in", side_effect=worlds) as world_in, \
+                patch.object(secrets, "eval_json", return_value="tickets.example.test"), \
+                patch.object(helper.time, "sleep"):
+            try:
+                return found.site(), world_in.call_count
+            except RuntimeError as error:
+                return error, world_in.call_count
+
+    def test_a_document_replaced_while_the_check_starts_is_read_again(self):
+        self.assertEqual(self.site([self.GONE, 7]), ("tickets.example.test", 2))
+
+    def test_a_page_that_keeps_losing_its_document_still_fails_and_asks(self):
+        error, _ = self.site([self.GONE] * 10)
+        self.assertIs(error, self.GONE)
+
+    def test_another_failure_is_not_retried(self):
+        other = RuntimeError("Runtime.evaluate failed: too large")
+        self.assertEqual(self.site([other, 7]), (other, 1))
+
+
+class DesktopPurchaseTest(unittest.TestCase):
+    """The real checks, with the page's answers scripted by what is asked."""
+
+    def purchases(self, answers, frames=()):
+        found = object.__new__(RealPurchases)
+        found.client, found.session = Mock(), "page"
+        asked = []
+
+        def ask(session, world, call):
+            asked.append((session, call))
+            for start, answer in answers.items():
+                if call.startswith(start):
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer(call) if callable(answer) else answer
+            raise AssertionError(call)
+
+        found.ask = ask
+        found.frames = lambda deadline: list(frames)
+        return found, asked
+
+    def test_a_click_asks_only_when_its_spot_lands_on_a_control_that_pays(self):
+        found, _ = self.purchases({"pagePoint": {"x": 5, "y": 6, "inside": True},
+                                   "purchaseAt(5, 6": {"purchase": PAY, "frames": False}})
+        self.assertEqual(found.desktop({"points": [{"x": 100, "y": 200}]}), PAY)
+        found, asked = self.purchases({"pagePoint": {"x": 5, "y": 6, "inside": True},
+                                       "purchaseAt": {"purchase": None, "inFrame": False, "frames": False}})
+        self.assertIsNone(found.desktop({"points": [{"x": 100, "y": 200}]}))
+        self.assertFalse(any(call.startswith("paymentPage") for _, call in asked))
+        # Outside the browser window: nothing on the page is pressed.
+        found, _ = self.purchases({"pagePoint": {"x": -5, "y": 6, "inside": False}})
+        self.assertIsNone(found.desktop({"points": [{"x": 1, "y": 2}]}))
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to run the browser helper's JavaScript")
+    def test_zoomed_desktop_point_maps_to_the_intended_page_control(self):
+        script = r"""
+            const assert = require("node:assert/strict");
+            const { readFileSync } = require("node:fs");
+            const { runInNewContext } = require("node:vm");
+            const window = {
+                devicePixelRatio: 2 / 3, innerWidth: 1920, innerHeight: 1069,
+                outerWidth: 1280, outerHeight: 800, screenX: 0, screenY: 0,
+                screen: { width: 1280, height: 800 },
+                visualViewport: { scale: 1, offsetLeft: 0, offsetTop: 0 },
+            };
+            let focused = true;
+            runInNewContext(readFileSync(0, "utf8"), { window, document: { hasFocus: () => focused } });
+            const { pagePoint } = window.__rakazoPurchase;
+            const placed = pagePoint(800, 487, [1280, 800]);
+            assert.ok(placed?.inside, "67% browser zoom must preserve the click location");
+            assert.equal(placed.x, 1200);
+            assert.equal(placed.y, 600);
+            assert.equal(pagePoint(800, 487, [2560, 1600]), null, "unverified display scale");
+            focused = false;
+            assert.equal(pagePoint(800, 487, [1280, 800]), null, "unfocused browser");
+        """
+        result = subprocess.run(["node", "-e", script], input=helper.PURCHASE_HELPERS,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_desktop_click_places_zoomed_points_using_the_physical_display(self):
+        found, asked = self.purchases({"pagePoint": {"x": 1200, "y": 600, "inside": True},
+                                     "purchaseAt(1200, 600": {"purchase": PAY, "frames": False}})
+        with patch.object(helper.subprocess, "check_output", return_value=b"1280 800\n") as geometry:
+            self.assertEqual(found.desktop({"points": [{"x": 800, "y": 487}]}), PAY)
+        geometry.assert_called_once()
+        self.assertIn(("page", "pagePoint(800, 487, [1280, 800])"), asked)
+
+    def test_a_key_or_a_click_that_cannot_be_placed_asks_when_the_page_shows_a_payment(self):
+        shows = {**PAY, "reason": "payment_page"}
+        for args in ({"enter": True}, {"unplaced": True}, {"points": [{"x": 1, "y": 2}]}):
+            found, asked = self.purchases({"pagePoint": None,
+                                           "paymentPage": {"purchase": shows, "frames": False}})
+            with self.subTest(args=args):
+                self.assertEqual(found.desktop(args), shows)
+                self.assertIn(("page", f"paymentPage(false, {json.dumps(args.get('enter') is True)})"), asked)
+
+    def test_the_page_s_frames_are_asked_when_the_page_itself_shows_nothing(self):
+        shows = {**PAY, "reason": "payment_page"}
+        found, asked = self.purchases({"paymentPage": lambda call: {"purchase": None, "frames": False}},
+                                      frames=[("frame-session", 7)])
+        original = found.ask
+
+        def ask(session, world, call):
+            if session == "frame-session":
+                return {"purchase": shows}
+            return original(session, world, call)
+
+        found.ask = ask
+        self.assertEqual(found.desktop({"enter": True}), shows)
+
+    def test_a_check_that_fails_asks_by_what_the_page_shows_and_an_unreadable_page_asks(self):
+        found, _ = self.purchases({"pagePoint": RuntimeError("gone"),
+                                   "paymentPage": {"purchase": None, "frames": False}})
+        self.assertIsNone(found.desktop({"points": [{"x": 1, "y": 2}]}))
+        found, _ = self.purchases({"pagePoint": RuntimeError("gone"), "paymentPage": RuntimeError("gone")})
+        self.assertEqual(found.desktop({"points": [{"x": 1, "y": 2}]}), helper.UNREADABLE_PURCHASE)
+
+    def test_a_page_with_a_payment_frame_is_asked_again_with_the_frame(self):
+        shows = {**PAY, "reason": "payment_page"}
+        found, _ = self.purchases({"purchaseAt(5.0, 6.0, false)": {"purchase": None, "inFrame": False, "frames": True},
+                                   "purchaseAt(5.0, 6.0, true)": {"purchase": shows, "frames": True}})
+        with patch.object(secrets, "payment_frames", return_value=[("f", "frame", 3)]):
+            self.assertEqual(found.click({"x": 0, "y": 1, "width": 10, "height": 10}, False), shows)
+        with patch.object(secrets, "payment_frames", return_value=[]):
+            self.assertIsNone(found.click({"x": 0, "y": 1, "width": 10, "height": 10}, False))
+
+    def test_a_spot_that_cannot_be_looked_into_asks_by_what_any_frame_shows(self):
+        shows = {**PAY, "reason": "payment_page"}
+        found, _ = self.purchases({"purchaseAt": RuntimeError("frame gone"),
+                                   "paymentPage": {"purchase": None, "frames": False}},
+                                  frames=[("frame-session", 7)])
+        original = found.ask
+        found.ask = lambda session, world, call: ({"purchase": shows} if session == "frame-session"
+                                                   else original(session, world, call))
+        self.assertEqual(found.click({"x": 0, "y": 0, "width": 10, "height": 10}, False), shows)
+
+    def test_a_control_out_of_view_is_offscreen_until_scrolled_to_and_then_unknown(self):
+        found, _ = self.purchases({"purchaseAt": {"offscreen": True},
+                                   "paymentPage": {"purchase": None, "frames": False}})
+        with self.assertRaises(helper.Offscreen):
+            found.click({"x": 0, "y": 900, "width": 10, "height": 10}, False)
+        self.assertIsNone(found.click({"x": 0, "y": 900, "width": 10, "height": 10}, True))
+        # Still out of view after scrolling: the page's own signals decide.
+        shows = {**PAY, "reason": "payment_page"}
+        found, _ = self.purchases({"purchaseAt": {"offscreen": True},
+                                   "paymentPage": {"purchase": shows, "frames": False}})
+        self.assertEqual(found.click({"x": 0, "y": 900, "width": 10, "height": 10}, True), shows)
+
+    def test_a_spot_inside_a_frame_of_the_same_process_is_looked_up_in_that_frame(self):
+        found, _ = self.purchases({"purchaseAt": {"purchase": None, "inFrame": True, "scroll": [0, 0], "frames": True}})
+        calls = {"DOM.getNodeForLocation": {"backendNodeId": 9, "frameId": "inner"},
+                 "Page.getFrameTree": {"frameTree": {"frame": {"id": "top"}}},
+                 "DOM.describeNode": {"node": {"nodeName": "BUTTON"}},
+                 "DOM.resolveNode": {"object": {"objectId": "button"}},
+                 "Runtime.callFunctionOn": {"result": {"value": PAY}}}
+        found.client.call.side_effect = lambda method, *args, **kwargs: calls[method]
+        with patch.object(secrets, "payment_frames", return_value=[]), \
+                patch.object(secrets, "world_in", return_value=4), patch.object(secrets, "eval_json"):
+            self.assertEqual(found.click({"x": 0, "y": 0, "width": 10, "height": 10}, False), PAY)
+
+
 class ActTest(unittest.TestCase):
     def act(self, actions, browser=None):
         browser = browser or FakeAgentBrowser()
@@ -672,15 +1250,19 @@ class ActTest(unittest.TestCase):
     def test_saved_logins_cards_and_pay_tokens_go_through_page_secrets_only(self):
         steps = [{"kind": "fill", "ref": "e3", "text": "fake-password", "origin": "https://portal.example.test",
                   "field": "password"},
+                 # A visible saved field on a dropdown picks its option in page_secrets too, never through
+                 # agent-browser's select, whose errors repeat the text.
+                 {"kind": "fill", "ref": "e4", "text": "fake-choice", "origin": "https://portal.example.test",
+                  "field": "username"},
                  {"kind": "fill", "text": CARD_NUMBER, "origin": MERCHANT, "field": "card", "cardField": "number"},
                  {"kind": "pay_token", "text": PAY_TOKEN, "origin": MERCHANT, "merchantAccountId": "acct_fake123"}]
         with patch.object(secrets, "run_step") as run_step:
             result, browser = self.act(steps)
-        self.assertEqual(result["completed"], 3)
-        self.assertEqual(browser.actions(), [["focus", "@e3"]])
+        self.assertEqual(result["completed"], 4)
+        self.assertEqual(browser.actions(), [["focus", "@e3"], ["focus", "@e4"]])
         self.assertEqual([call.args for call in run_step.call_args_list], [(9222, "tab-1", step) for step in steps])
         sent = json.dumps(browser.sent)
-        for secret in ("fake-password", CARD_NUMBER, PAY_TOKEN):
+        for secret in ("fake-password", "fake-choice", CARD_NUMBER, PAY_TOKEN):
             self.assertNotIn(secret, sent)
 
     def test_a_refused_secret_is_settled_and_an_unconfirmed_card_field_is_uncertain(self):
@@ -777,6 +1359,28 @@ class AgentBrowserTest(unittest.TestCase):
         self.assertIn("private text", run.call_args.kwargs["input"])
         self.assertEqual(run.call_args.kwargs["cwd"], browser.home)
 
+    def test_replaces_its_settings_whole_while_another_call_reads_them(self):
+        # Every call on the computer, one per screen, writes the same settings file, and agent-browser
+        # refuses one it reads half written: the file another call has open must stay whole.
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(helper.tempfile, "gettempdir", return_value=temp):
+            config = Path(helper.AgentBrowser(9222).config)
+            config.write_text('{"before": true}', encoding="utf-8")
+            with config.open(encoding="utf-8") as reading:
+                helper.AgentBrowser(9223)
+                self.assertEqual(reading.read(), '{"before": true}')
+            self.assertEqual(config.read_text(encoding="utf-8"), "{}")
+            self.assertEqual(os.listdir(config.parent), ["config.json"])
+
+    def test_leaves_no_staged_settings_file_when_the_swap_fails(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(helper.tempfile, "gettempdir", return_value=temp):
+            config = Path(helper.AgentBrowser(9222).config)
+            with patch.object(helper.os, "replace", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    helper.AgentBrowser(9223)
+            self.assertEqual(os.listdir(config.parent), ["config.json"])
+
     def test_refuses_a_browser_agent_browser_started_itself(self):
         launched = [{"success": True, "result": {"lifecycle": {"launched": True}}}]
         with patch.object(helper.subprocess, "run",
@@ -825,6 +1429,347 @@ class AgentBrowserTest(unittest.TestCase):
         self.assertEqual([call.kwargs["input"] for call in run.call_args_list],
                          [json.dumps([["tab", "front"]])] * 2)
 
+
+class FakeTabs:
+    """Chromium's tab list over its DevTools HTTP endpoint: front tab first, closed and activated by id."""
+
+    def __init__(self, *ids):
+        self.ids = list(ids)
+        self.closed, self.activated = [], []
+        # What happened, in order: agent-browser's session moved to a tab, or a tab closed.
+        self.events = []
+        # Tabs a page opens while the call runs, as Chromium would show them at its end.
+        self.opening = []
+        self.broken = False
+        # Tabs whose close request fails.
+        self.stuck = set()
+
+    def select(self, tab):
+        self.events.append(("select", tab))
+
+    def list(self, _port=None):
+        return [{"type": "page", "id": tab, "title": f"Report {tab}", "url": f"https://portal.example.test/{tab}"}
+                for tab in self.ids]
+
+    def urlopen(self, url, timeout=None):
+        tab = url.rsplit("/", 1)[1]
+        if "/json/activate/" in url and self.broken:
+            raise OSError("no answer")
+        if "/json/close/" in url and tab in self.stuck:
+            raise OSError("no answer")
+        if "/json/close/" in url:
+            self.events.append(("close", tab))
+            self.closed.append(tab)
+            self.ids.remove(tab)
+        else:
+            self.activated.append(tab)
+            self.ids.remove(tab)
+            self.ids.insert(0, tab)
+        return Mock()
+
+
+class NewTabTest(unittest.TestCase):
+    """A tab a page opens, as a pop-up, a link to a new tab or a report it opens once made, is named in the result."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = home.name
+
+    def call(self, chromium, own, browser="browser-1", port=9222, ours=None):
+        """One call's view of the tabs: those opened since the last call, and the note it gives."""
+        with patch.object(helper, "page_tabs", chromium.list), \
+                patch.object(helper.urllib.request, "urlopen", chromium.urlopen):
+            tabs = helper.Tabs(self.home, port, browser, chromium.select)
+            tabs.begin()
+            chromium.ids[:0] = chromium.opening
+            chromium.opening = []
+            now, opened, flooded = tabs.end(own, ours=ours)
+        return [tab["id"] for tab in opened], tabs.note(now, opened, now[0]["url"]), flooded
+
+    def test_names_the_tabs_opened_since_the_last_call(self):
+        chromium = FakeTabs("a")
+        self.assertEqual(self.call(chromium, "a")[0], [])
+        chromium.ids.insert(0, "b")
+        self.assertEqual(self.call(chromium, "b")[0], ["b"])
+        self.assertEqual(self.call(chromium, "b")[0], [])
+        chromium.ids[0] = "c"
+        self.assertEqual(self.call(chromium, "c")[0], ["c"])
+        # The helper's own tab, opened to leave the browser's new tab page, is not news.
+        chromium.ids.insert(0, "d")
+        self.assertEqual(self.call(chromium, "d", ours="d")[0], [])
+        # Another screen's browser is kept apart: its first call names every tab but its own.
+        self.assertEqual(self.call(FakeTabs("x", "y"), "x", port=9223)[0], ["y"])
+        # Written whole: nothing is left beside it.
+        self.assertEqual(sorted(os.listdir(self.home)), ["tabs-9222.json", "tabs-9223.json"])
+        Path(self.home, "tabs-9222.json").write_text("not json")
+        self.assertEqual(self.call(chromium, "d")[0], ["c", "a"])
+
+    def test_after_the_browser_starts_every_tab_but_the_call_s_own_is_new_and_none_is_closed(self):
+        chromium = FakeTabs("a")
+        self.call(chromium, "a")
+        # Started again, maybe with the person's own tabs restored: they are named, never closed.
+        restored = FakeTabs("r1", "r2", "r3", "r4", "r5")
+        opened, note, flooded = self.call(restored, "r1", browser="browser-2")
+        self.assertEqual((opened, flooded, restored.closed), (["r2", "r3", "r4", "r5"], False, []))
+        self.assertTrue(note.startswith('4 new tabs opened behind this one: "Report r2" at '))
+        self.assertTrue(note.endswith("; and 1 more."))
+
+    def test_a_flood_of_tabs_is_closed_and_the_bot_s_own_tab_is_in_front_again(self):
+        chromium = FakeTabs("own")
+        self.call(chromium, "own")
+        # During a call: 60 window.open calls with no click.
+        chromium.opening = [f"p{index}" for index in range(60)]
+        opened, note, flooded = self.call(chromium, "own")
+        self.assertEqual((chromium.ids, opened, flooded), (["own"], [], True))
+        self.assertEqual(len(chromium.closed), 60)
+        self.assertEqual(chromium.activated, ["own"])
+        self.assertEqual(note, "The page opened 60 tabs at once, more than 3, so they were closed.")
+        # agent-browser's session moves to the bot's tab before any closes: a session whose tab is closed
+        # under it stops answering.
+        self.assertEqual(chromium.events[0], ("select", "own"))
+        self.assertEqual(len(chromium.events), 61)
+        # Between calls: closed before the call picks the tab it reads, after the session moved to the
+        # tab in front of those the last call left.
+        chromium.events = []
+        chromium.ids[:0] = [f"q{index}" for index in range(5)]
+        opened, note, _ = self.call(chromium, "own")
+        self.assertEqual((chromium.ids, opened), (["own"], []))
+        self.assertEqual(chromium.events[0], ("select", "own"))
+        self.assertEqual(note, "The page opened 5 tabs at once, more than 3, so they were closed.")
+        # A report, or a few tabs, stay open and are named.
+        chromium.opening = ["r1", "r2", "r3"]
+        opened, note, flooded = self.call(chromium, "own")
+        self.assertEqual((opened, flooded, chromium.ids), (["r1", "r2", "r3"], False, ["r1", "r2", "r3", "own"]))
+
+    def test_the_call_s_own_tab_is_never_closed_even_when_it_opened_with_the_flood(self):
+        # browser_navigate from the browser's own page opens the site in a tab of its own; the site
+        # then opens 60 pop-ups as it loads.
+        chromium = FakeTabs("newtab")
+        self.call(chromium, "newtab")
+        chromium.ids.remove("newtab")
+        chromium.opening = [f"p{index}" for index in range(30)] + ["site"] + [f"p{index}" for index in range(30, 60)]
+        opened, note, flooded = self.call(chromium, "site", ours="site")
+        self.assertEqual((chromium.ids, opened, flooded), (["site"], [], True))
+        self.assertNotIn("site", chromium.closed)
+        self.assertEqual(chromium.activated, ["site"])
+        self.assertEqual(note, "The page opened 60 tabs at once, more than 3, so they were closed.")
+
+    def test_a_flood_with_none_of_the_last_call_s_tabs_left_keeps_the_tab_in_front(self):
+        chromium = FakeTabs("a")
+        self.call(chromium, "a")
+        chromium.ids = [f"x{index}" for index in range(5)]
+        opened, _, _ = self.call(chromium, "x0")
+        self.assertEqual((chromium.ids, opened), (["x0"], []))
+        self.assertEqual(json.loads(Path(self.home, "tabs-9222.json").read_text())["opened"], [])
+
+    def test_only_tabs_that_closed_are_counted_and_the_rest_are_tried_again(self):
+        chromium = FakeTabs("own")
+        self.call(chromium, "own")
+        chromium.stuck = {"p0", "p1"}
+        chromium.opening = [f"p{index}" for index in range(6)]
+        _, note, _ = self.call(chromium, "own")
+        self.assertEqual(note.split(".")[0], "The page opened 4 tabs at once, more than 3, so they were closed")
+        self.assertEqual(sorted(chromium.ids), ["own", "p0", "p1"])
+        # Past the deadline, nothing more is closed in this call.
+        tabs = helper.Tabs(self.home, 9222, "browser-1", chromium.select)
+        tabs.deadline = time.monotonic() - 1
+        with patch.object(helper.urllib.request, "urlopen", chromium.urlopen):
+            self.assertEqual(tabs.close(["p2"], None), [])
+
+    def test_tab_work_ends_inside_the_supervisor_s_limit(self):
+        with patch.object(helper, "STARTED", time.monotonic() - 18):
+            self.assertLessEqual(helper.tab_deadline() - time.monotonic(), helper.TABS_DONE_BY - 18 + 0.1)
+
+    def test_a_front_tab_that_cannot_be_brought_back_still_leaves_the_note_and_the_tabs_kept(self):
+        chromium = FakeTabs("own")
+        self.call(chromium, "own")
+        chromium.broken = True
+        chromium.opening = [f"p{index}" for index in range(10)]
+        opened, note, flooded = self.call(chromium, "own")
+        self.assertEqual((chromium.ids, flooded), (["own"], True))
+        self.assertEqual(note, "The page opened 10 tabs at once, more than 3, so they were closed.")
+        self.assertEqual(json.loads(Path(self.home, "tabs-9222.json").read_text())["tabs"], ["own"])
+
+    def test_tabs_pages_open_a_few_at_a_time_are_kept_to_eight_and_the_person_s_never_closed(self):
+        # The browser started with the person's own tabs restored.
+        chromium = FakeTabs("own", *[f"mine{index}" for index in range(10)])
+        self.call(chromium, "own")
+        notes = []
+        for round in range(4):
+            own = chromium.ids[0]
+            chromium.opening = [f"d{round}{index}" for index in range(3)]
+            notes.append(self.call(chromium, own)[1])
+        self.assertTrue(all(f"mine{index}" in chromium.ids for index in range(10)))
+        # Eight besides the tab the call read, which is never closed.
+        self.assertEqual([tab for tab in chromium.ids if tab.startswith("d") and tab != own],
+                         ["d30", "d31", "d32", "d21", "d22", "d10", "d11", "d12"])
+        # The ones longest out of sight went first.
+        self.assertEqual(sorted(chromium.closed), ["d00", "d01", "d02"])
+        self.assertNotIn("Closed", notes[2])
+        one = helper.Tabs(self.home, 9222, "browser-1", print)
+        one.trimmed = 1
+        self.assertEqual(one.note([], [], ""), "Closed the oldest tab a page had opened, to keep at most 8.")
+        self.assertTrue(notes[3].startswith("Closed the 3 oldest tabs pages had opened, to keep at most 8. "))
+        # The tab in front, listed again after the trim, is named once.
+        self.assertIn("page tools now read the one in front", notes[3])
+        self.assertEqual(notes[3].count('"Report d30"'), 1)
+
+    def test_says_which_tab_page_tools_now_read_and_that_the_one_before_is_still_open(self):
+        a, b, c = FakeTabs("a", "b", "c").list()
+        self.assertIsNone(helper.tab_note([], [a], a["url"]))
+        self.assertEqual(helper.tab_note([b], [b, a], b["url"]),
+                         'A new tab opened, and page tools now read it: "Report b" at https://portal.example.test/b; '
+                         "the tab before it is still open.")
+        self.assertEqual(helper.tab_note([b], [b, a], a["url"]),
+                         'A new tab opened, and page tools now read it: "Report b" at https://portal.example.test/b; '
+                         "the tab before it is still open. Take a snapshot to read it.")
+        self.assertEqual(helper.tab_note([c, b], [c, b, a], c["url"]),
+                         '2 new tabs opened, and page tools now read the one in front: "Report c" at '
+                         'https://portal.example.test/c; the others are "Report b" at https://portal.example.test/b; '
+                         "the tabs before them are still open.")
+        self.assertEqual(helper.tab_note([b], [a, b], a["url"]),
+                         'A new tab opened behind this one: "Report b" at https://portal.example.test/b.')
+        self.assertEqual(helper.tab_note([b, c], [a, b, c], a["url"]), '2 new tabs opened behind this one: "Report b" at '
+                         'https://portal.example.test/b; "Report c" at https://portal.example.test/c.')
+        many = FakeTabs("a", *"bcdef").list()
+        self.assertTrue(helper.tab_note(many[1:], many, many[0]["url"]).endswith(
+            '"Report d" at https://portal.example.test/d; and 2 more.'))
+        long = {"id": "d", "title": 'x"' * 300, "url": "https://portal.example.test/" + "y" * 900}
+        note = helper.tab_note([long], [long], long["url"])
+        self.assertLess(len(note), 1000)
+        self.assertIn('\\"x', note)
+
+    def run_call(self, chromium, result, note=None, opens=(), command="snapshot", reread=None):
+        browser = FakeAgentBrowser()
+        browser.home = self.home
+        reads = []
+
+        self.deadlines = []
+
+        def snapshot(current, settle=None, query=None):
+            # The page tools read the tab in front: during the call, a tab the page just opened.
+            if reads:
+                self.deadlines.append(browser.deadline - time.monotonic())
+            if reads and reread:
+                raise reread
+            first = not reads
+            chromium.ids[:0] = opens if first else []
+            reads.append(chromium.ids[0])
+            return {**result, "url": f"https://portal.example.test/{chromium.ids[0]}",
+                    **({"note": note} if note and first else {})}
+
+        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "9222"}), \
+                patch.object(helper, "wait_for_cdp", return_value={"webSocketDebuggerUrl": "ws://b/1"}), \
+                patch.object(helper, "page_tabs", chromium.list), \
+                patch.object(helper.urllib.request, "urlopen", chromium.urlopen), \
+                patch.object(helper, "AgentBrowser", return_value=browser), \
+                patch.object(browser, "use_tab", create=True) as use_tab, \
+                patch.object(helper.PageBrowser, "snapshot", autospec=True, side_effect=snapshot), \
+                patch.object(helper.PageBrowser, "act", autospec=True,
+                             side_effect=lambda current, _: {**snapshot(current), "completed": 1}), \
+                patch("builtins.print") as printed:
+            args = '{"actions": [{"kind": "click", "ref": "e1"}]}' if command == "act" else "{}"
+            self.assertEqual(helper.run(["rakazo-page-browser", command, args]), 0)
+        return json.loads(printed.call_args.args[0]), reads, use_tab
+
+    def test_a_report_a_page_opened_after_the_last_call_is_named_in_the_next_result(self):
+        reports = {"ok": True, "title": "Report", "tree": "", "elements": []}
+        chromium = FakeTabs("a")
+        self.assertNotIn("note", self.run_call(chromium, reports)[0])
+        chromium.ids.insert(0, "pdf")
+        result = self.run_call(chromium, reports, note="The page showed an alert, now closed.")[0]
+        self.assertEqual(result["note"], 'The page showed an alert, now closed. A new tab opened, and page tools now '
+                         'read it: "Report pdf" at https://portal.example.test/pdf; the tab before it is still open.')
+        self.assertNotIn("note", self.run_call(chromium, reports)[0])
+
+    def guest_memory(self):
+        def read(path, *args, **kwargs):
+            if path == "/proc/meminfo":
+                return StringIO("MemTotal: 8192 kB\nMemAvailable: 2048 kB\n")
+            return open(path, *args, **kwargs)
+        return patch.object(helper, "open", create=True, side_effect=read)
+
+    def test_browser_health_counts_tabs_after_the_call_and_reads_guest_memory(self):
+        with patch.dict(os.environ, {"RAKAZO_BROWSER_VM_MEMORY": "1"}), self.guest_memory():
+            result, _, _ = self.run_call(FakeTabs("original"), {"ok": True}, opens=["new"])
+        self.assertEqual(result["browserHealth"], {
+            "tabCount": 2, "memoryAvailableBytes": 2048 * 1024, "memoryTotalBytes": 8192 * 1024,
+        })
+
+    def test_browser_health_reports_only_memory_if_the_final_tab_list_fails(self):
+        with patch.dict(os.environ, {"RAKAZO_BROWSER_VM_MEMORY": "1"}), self.guest_memory(), \
+                patch.object(helper.Tabs, "end", side_effect=RuntimeError("tab list unavailable")):
+            result, _, _ = self.run_call(FakeTabs("original"), {"ok": False}, opens=["new"])
+        self.assertEqual(result["browserHealth"], {
+            "memoryAvailableBytes": 2048 * 1024, "memoryTotalBytes": 8192 * 1024,
+        })
+
+    def test_a_hostile_page_s_sixty_pop_ups_are_closed_and_the_bot_reads_its_own_page(self):
+        reports = {"ok": True, "title": "Report", "tree": "", "elements": []}
+        chromium = FakeTabs("own")
+        self.run_call(chromium, reports)
+        result, reads, use_tab = self.run_call(chromium, reports, opens=[f"p{index}" for index in range(60)],
+                                               note='The page showed an alert, now closed: "Claim your prize".')
+        self.assertEqual(chromium.ids, ["own"])
+        self.assertEqual(reads, ["p0", "own"])
+        use_tab.assert_called_with("own")
+        # The re-read answers within the tab work's deadline, not agent-browser's usual 20 seconds.
+        self.assertEqual(len(self.deadlines), 1)
+        self.assertLessEqual(self.deadlines[0], helper.TAB_WORK_SECONDS)
+        self.assertEqual(result["url"], "https://portal.example.test/own")
+        self.assertEqual(result["note"], "The page opened 60 tabs at once, more than 3, so they were closed.")
+
+    def test_nothing_read_from_a_closed_tab_is_returned_when_the_bot_s_tab_cannot_be_read_again(self):
+        reports = {"ok": True, "title": "Report", "tree": "- link \"Win a prize\" [ref=e1]", "elements": [{"ref": "e1"}]}
+        for command in ("snapshot", "act"):
+            chromium = FakeTabs("own")
+            self.run_call(chromium, reports)
+            # An alert the act reported may have come from a closed pop-up: its text goes too.
+            result = self.run_call(chromium, {**reports, "dialog": "alert"}, opens=[f"p{index}" for index in range(60)],
+                                   command=command, note='The page showed an alert, now closed: "Claim your prize".',
+                                   reread=RuntimeError(helper.NO_ANSWER))[0]
+            self.assertEqual(chromium.ids, ["own"])
+            self.assertEqual(result, {"ok": False, "error": helper.REREAD_FAILED,
+                                      "note": "The page opened 60 tabs at once, more than 3, so they were closed.",
+                                      **({"completed": 1, "uncertain": False} if command == "act" else {})})
+
+    def test_every_command_answers_by_the_deadline_while_tabs_are_closed_and_read_again(self):
+        browser = helper.AgentBrowser(9222)
+        answer = subprocess.CompletedProcess([], 0, json.dumps([{"success": True, "result": {}}]), "")
+        with patch.object(helper.subprocess, "run", return_value=answer) as run:
+            browser.batch([["snapshot"]])
+            browser.deadline = time.monotonic() + 3
+            browser.batch([["snapshot"]])
+            browser.session_tab()
+            browser.deadline = time.monotonic() - 1
+            browser.batch([["snapshot"]])
+        timeouts = [call.kwargs["timeout"] for call in run.call_args_list]
+        self.assertEqual(timeouts[0], 20.0)
+        self.assertTrue(2 < timeouts[1] <= 3)
+        self.assertEqual(timeouts[2], 1.0)
+        self.assertEqual(timeouts[3], 0.2)
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        tabs = helper.Tabs(home.name, 9222, "browser-1", print)
+        tabs.deadline = time.monotonic() + 1
+        with patch.object(helper.urllib.request, "urlopen") as urlopen:
+            tabs.close(["p1"], None)
+        self.assertLessEqual(urlopen.call_args.kwargs["timeout"], 1)
+
+    def test_a_tab_list_that_fails_at_the_start_closes_nothing_at_the_end(self):
+        chromium = FakeTabs("a")
+        self.run_call(chromium, {"ok": True, "title": "Report", "tree": "", "elements": []})
+        with patch.object(helper.Tabs, "begin", side_effect=OSError("no answer")):
+            self.run_call(chromium, {"ok": True, "title": "Report", "tree": "", "elements": []},
+                          opens=[f"p{index}" for index in range(5)])
+        self.assertEqual(chromium.closed, [])
+
+    def test_a_tab_list_that_fails_leaves_the_result_as_it_is(self):
+        reports = {"ok": True, "title": "Report", "tree": "", "elements": []}
+        with patch.object(helper.Tabs, "end", side_effect=OSError("read-only")):
+            result = self.run_call(FakeTabs("a"), reports)[0]
+        self.assertEqual(result, {**reports, "url": "https://portal.example.test/a"})
 
 class RunTest(unittest.TestCase):
     def test_without_a_browser_falls_back_to_the_desktop_without_doubt(self):
@@ -887,12 +1832,29 @@ class RunTest(unittest.TestCase):
                 patch.object(helper, "http_get_json", side_effect=[listing, opened]), \
                 patch.object(helper.urllib.request, "urlopen"), \
                 patch.object(helper, "AgentBrowser", return_value=browser), \
-                patch.object(browser, "use_tab", create=True), \
+                patch.object(browser, "use_tab", create=True) as use_tab, \
                 patch.object(helper.time, "sleep"), patch("builtins.print") as printed:
             self.assertEqual(helper.run(["rakazo-page-browser", "navigate", '{"url": "https://portal.example.test/"}']), 0)
         self.assertEqual(json.loads(printed.call_args.args[0])["ok"], True)
         self.assertEqual(browser.sent[0], ["tab", "new", "https://portal.example.test/"])
+        use_tab.assert_called_once_with("site")
         self.assertFalse(any("location.assign(" in " ".join(command) for command in browser.sent))
+
+    def test_navigating_from_a_browser_page_reads_the_tab_it_opened_even_if_a_pop_up_is_in_front(self):
+        listing = [{"type": "page", "id": "newtab", "url": "chrome://newtab/"}]
+        browser = FakeAgentBrowser(requests=[])
+        browser.stuck = True
+        original = browser.answer
+        browser.answer = lambda command: {"targetId": "site"} if command[:2] == ["tab", "new"] else original(command)
+        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "1"}), patch.object(helper, "wait_for_cdp"), \
+                patch.object(helper, "http_get_json", side_effect=[listing, listing]), \
+                patch.object(helper, "front_tab", side_effect=[("newtab", "chrome://newtab/"), ("pop-up", "x")]), \
+                patch.object(helper.urllib.request, "urlopen"), \
+                patch.object(helper, "AgentBrowser", return_value=browser), \
+                patch.object(browser, "use_tab", create=True) as use_tab, \
+                patch.object(helper.time, "sleep"), patch("builtins.print"):
+            helper.run(["rakazo-page-browser", "navigate", '{"url": "https://portal.example.test/"}'])
+        use_tab.assert_called_once_with("site")
 
     def test_a_navigation_that_never_reaches_a_new_page_is_left_to_the_desktop(self):
         browser = FakeAgentBrowser()
@@ -1218,7 +2180,8 @@ class SavedLoginTest(unittest.TestCase):
 
     def test_a_field_in_another_site_s_frame_is_refused_and_its_own_site_s_is_filled(self):
         browser = LoginFrameBrowser(focus_in_frame=True)
-        with self.assertRaisesRegex(secrets.Refused, "in a frame from https://auth.example.test"):
+        with self.assertRaisesRegex(secrets.Refused, "in a frame from https://auth.example.test, and this login is "
+                                    "saved for https://portal.example.test,"):
             secrets.fill_focused(browser.client, "page", dict(self.STEP))
         self.assertEqual(browser.filled_in(), [])
         browser = LoginFrameBrowser(focus_in_frame=True, frame_check={"same": True})
@@ -1228,6 +2191,123 @@ class SavedLoginTest(unittest.TestCase):
             browser = LoginFrameBrowser(focus_in_frame=True, frame_check=check)
             with self.subTest(check=check), self.assertRaisesRegex(secrets.Refused, error):
                 secrets.fill_focused(browser.client, "page", dict(self.STEP))
+
+
+class FrameSocket:
+    """A socket that hands out its bytes a few at a time, as a network would."""
+
+    def __init__(self, data, step=1000):
+        self.data, self.step = bytearray(data), step
+
+    def recv(self, size):
+        taken = bytes(self.data[:min(size, self.step)])
+        del self.data[:len(taken)]
+        return taken
+
+    def settimeout(self, _):
+        pass
+
+
+def ws_frame(payload, mask=None):
+    n = len(payload)
+    header = bytearray([0x81])
+    mask_bit = 0x80 if mask else 0
+    if n < 126:
+        header.append(mask_bit | n)
+    elif n < 65536:
+        header += bytes([mask_bit | 126]) + n.to_bytes(2, "big")
+    else:
+        header += bytes([mask_bit | 127]) + n.to_bytes(8, "big")
+    if mask:
+        return bytes(header) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + payload
+
+
+class CdpFrameTest(unittest.TestCase):
+    BIG = 3 * 1024 * 1024
+
+    def client(self, *frames):
+        client = secrets.CdpClient("ws://browser.example.test:9222/test")
+        client._sock = FrameSocket(b"".join(frames))
+        return client
+
+    def event(self, size):
+        return json.dumps({"method": "Network.requestWillBeSent", "params": {"url": "data:image/png;base64," + "A" * size}}).encode()
+
+    def test_an_oversized_event_is_skipped_and_the_next_message_is_read(self):
+        small = json.dumps({"method": "Page.loadEventFired", "params": {}}).encode()
+        for mask in (None, b"\x01\x02\x03\x04"):
+            with self.subTest(masked=bool(mask)):
+                client = self.client(ws_frame(self.event(self.BIG), mask), ws_frame(small, mask))
+                self.assertEqual(client._read_frame(), small)
+                self.assertEqual(len(client._buf), 0)
+
+    def test_a_skipped_frame_is_not_held_in_memory(self):
+        client = self.client(ws_frame(self.event(self.BIG)))
+        client._sock.data.extend(ws_frame(b"{}"))
+        peak = 0
+        original = client._drain
+
+        def drain():
+            nonlocal peak
+            original()
+            peak = max(peak, len(client._buf))
+        client._drain = drain
+        self.assertEqual(client._read_frame(), b"{}")
+        self.assertLess(peak, 128 * 1024)
+
+    def test_skipping_resumes_after_a_read_times_out(self):
+        small = b'{"method": "A"}'
+        client = self.client(ws_frame(self.event(self.BIG)), ws_frame(small))
+        real = client._sock
+        calls = [0]
+
+        class Flaky(FrameSocket):
+            def recv(self, size):
+                calls[0] += 1
+                if calls[0] % 7 == 0:
+                    raise socket.timeout()
+                return real.recv(size)
+        client._sock = Flaky(b"")
+        for _ in range(10000):
+            try:
+                self.assertEqual(client._read_frame(), small)
+                break
+            except socket.timeout:
+                continue
+        else:
+            self.fail("never finished")
+
+    def test_an_oversized_reply_fails_only_its_own_request(self):
+        for mask in (None, b"\x09\x08\x07\x06"):
+            with self.subTest(masked=bool(mask)):
+                reply = json.dumps({"id": 7, "result": {"data": "A" * self.BIG}}).encode()
+                client = self.client(ws_frame(reply, mask))
+                client._next_id = 7
+                with patch.object(secrets.os, "urandom", return_value=b"1234"), \
+                        patch.object(client, "_send"), self.assertRaisesRegex(RuntimeError, "Runtime.evaluate failed.*too large"):
+                    client.call("Runtime.evaluate", timeout_s=5)
+
+    def test_an_oversized_download_still_begins(self):
+        begin = json.dumps({"method": "Browser.downloadWillBegin", "params": {
+            "frameId": "F1", "guid": "0a1b-2c3d", "url": "data:text/csv;base64," + "A" * self.BIG,
+            "suggestedFilename": "export.csv"}}, separators=(",", ":")).encode()
+        client = helper.CdpClient("ws://browser.example.test:9222/test")
+        client._sock = FrameSocket(ws_frame(begin) + ws_frame(b"{}"))
+        self.assertEqual(client._read_frame(), b"{}")
+        self.assertEqual(list(client.downloads), ["0a1b-2c3d"])
+
+    def test_an_oversized_navigation_counts_for_every_frame(self):
+        navigated = json.dumps({"method": "Page.frameNavigated", "params": {
+            "frame": {"id": "F1", "url": "data:text/html;base64," + "A" * self.BIG}}}, separators=(",", ":")).encode()
+        client = self.client(ws_frame(navigated), ws_frame(b"{}"))
+        before = client.navigations("S1", "F2")
+        self.assertEqual(client._read_frame(), b"{}")
+        self.assertEqual(client.navigations("S1", "F2"), before + 1)
+
+    def test_a_frame_just_under_the_limit_is_still_read(self):
+        payload = self.event(secrets.MAX_FRAME_BYTES - 200)
+        self.assertEqual(self.client(ws_frame(payload))._read_frame(), payload)
 
 
 class DownloadTest(unittest.TestCase):
@@ -1662,6 +2742,57 @@ class DownloadTest(unittest.TestCase):
         current.downloads = downloads
         with patch.object(current, "snapshot", return_value={"url": "https://bank.example/", "title": "Bank"}):
             self.assertEqual(current.navigate(self.URL), {"ok": True, "url": "https://bank.example/", "title": "Bank"})
+
+    def test_a_pdf_the_tab_shows_is_saved_once_with_the_call_s_downloads(self):
+        browser = FakeAgentBrowser()
+        current = page(browser)
+        shows = iter([True, False])
+        original = browser.batch
+
+        def batch(commands, **kwargs):
+            if commands == [["eval", helper.SAVE_PDF.replace("NAME", '""')]]:
+                return [{"result": next(shows)}]
+            return original(commands, **kwargs)
+
+        blob = {"title": "4b1d", "url": "blob:https://bank.example/4b1d"}
+        with patch.object(browser, "batch", side_effect=batch):
+            current.save_pdf(blob)
+            self.assertEqual(browser.sent, [])
+            current.downloads = self.downloads()
+            current.save_pdf(blob)
+            current.save_pdf(blob)
+        # Waited for as a download link is, until Chromium begins the download.
+        self.assertEqual(self.client.download_links, [1.0])
+        self.assertIn('document.contentType !== "application/pdf"', helper.SAVE_PDF)
+        self.assertIn("window.__rakazoPdfSaved", helper.SAVE_PDF)
+
+    def test_a_saved_pdf_is_named_after_its_title_made_safe_unless_that_is_only_its_address(self):
+        browser = FakeAgentBrowser()
+        current = page(browser)
+        current.downloads = self.downloads()
+        names = []
+
+        def batch(commands, **_):
+            names.append(json.loads(commands[0][1].split("link.download = ", 1)[1].split(";", 1)[0]))
+            return [{"result": False}]
+
+        with patch.object(browser, "batch", side_effect=batch):
+            for title, url in (("Larkspur annual statement 2031", "blob:https://bank.example/4b1d"),
+                               ("4b1d", "blob:https://bank.example/4b1d"),
+                               ("statement.pdf", "https://bank.example/files/statement.pdf"),
+                               ("../../.ssh/id `rm -rf`.PDF", "blob:https://bank.example/9c2e"),
+                               ("", "blob:https://bank.example/9c2e"),
+                               ("2026", "https://bank.example/reports/2026/export")):
+                current.save_pdf({"title": title, "url": url})
+        self.assertEqual(names, ["Larkspur annual statement 2031.pdf", "", "", "_.._.ssh_id _rm -rf_.PDF", "", "2026.pdf"])
+
+    def test_a_snapshot_saves_and_lists_the_pdf_its_tab_shows(self):
+        page_result = {"ok": True, "url": "blob:https://bank.example/4b1d", "title": "", "tree": "", "elements": []}
+        with patch.object(helper.PageBrowser, "save_pdf", autospec=True) as save_pdf:
+            result = self.run_helper("snapshot", {"downloads": "bots/b1/Downloads"}, page_result)
+        save_pdf.assert_called_once()
+        self.assertEqual(result, {**page_result, "downloads": [{"name": "statement.pdf",
+            "path": "bots/b1/Downloads/statement.pdf", "size": 4, "type": "application/pdf"}]})
 
     def test_download_links_are_tracked_before_clicking(self):
         browser = FakeAgentBrowser()

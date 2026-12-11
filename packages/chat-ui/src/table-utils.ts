@@ -124,8 +124,11 @@ export function parseNumericText(value: string): number | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
   const negative = /^\(.*\)$/.test(trimmed);
-  const cleaned = trimmed.replace(/^\((.*)\)$/, "$1").replace(/[$€£%\s]/g, "");
-  if (!/^-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(cleaned)) return null;
+  const cleaned = trimmed
+    .replace(/^\((.*)\)$/, "$1")
+    .replace(/[$€£%\s]/g, "")
+    .replace(/\u2212/g, "-");
+  if (!/^[+-]?((\d{1,3}(,\d{3})+|\d+)(\.\d+)?|\.\d+)$/.test(cleaned)) return null;
   const n = Number(cleaned.replace(/,/g, ""));
   return Number.isFinite(n) ? (negative ? -Math.abs(n) : n) : null;
 }
@@ -159,12 +162,25 @@ export function columnSortLabel(
   return label;
 }
 
-/** Compare non-empty cells: numeric when both parse, else text. */
-export function compareCellText(a: string, b: string): number {
+const tableCollators = new Map<string, Intl.Collator>();
+
+function tableCollatorFor(locale?: string): Intl.Collator {
+  const key = locale ?? "";
+  let collator = tableCollators.get(key);
+  if (!collator) {
+    collator = new Intl.Collator(locale || undefined, { numeric: true, sensitivity: "base" });
+    tableCollators.set(key, collator);
+  }
+  return collator;
+}
+
+/** Compare non-empty cells with numbers before text in ascending order. */
+export function compareCellText(a: string, b: string, locale?: string): number {
   const an = parseNumericText(a);
   const bn = parseNumericText(b);
-  if (an !== null && bn !== null) return an - bn;
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  if (an !== null) return bn !== null ? an - bn : -1;
+  if (bn !== null) return 1;
+  return tableCollatorFor(locale).compare(a, b);
 }
 
 /** Stable sort on one column; empty cells always sink to the bottom. */
@@ -172,6 +188,7 @@ export function sortRows(
   rows: string[][],
   columnIndex: number,
   direction: TableSortDirection,
+  locale?: string,
 ): string[][] {
   const factor = direction === "asc" ? 1 : -1;
   return [...rows].sort((a, b) => {
@@ -180,7 +197,7 @@ export function sortRows(
     if (av === "" && bv === "") return 0;
     if (av === "") return 1;
     if (bv === "") return -1;
-    return factor * compareCellText(av, bv);
+    return factor * compareCellText(av, bv, locale);
   });
 }
 
@@ -194,7 +211,7 @@ export function nextSort(
   return null;
 }
 
-// Matches the .rk-table-cell-text max-width so min-width never outgrows it.
+// The .rk-table-cell-text max-width, so min-width never outgrows it.
 const MAX_WIDTH_CHARS = 60;
 
 /** ch-based min-width per column from the longest cell, capped. */
@@ -212,9 +229,18 @@ export function columnMinWidths(columns: string[], rows: string[][]): Record<num
 }
 
 // Leading = + - @ after any whitespace would be evaluated as a formula by
-// spreadsheet apps; prefix a quote so exports stay inert.
+// spreadsheet apps; prefix a quote so exports stay inert. Plain numbers
+// ("-12.5", "+4", "-3%") and a lone "-" placeholder are not formulas, so they
+// pass through and stay numeric in the sheet.
 const FORMULA_PREFIX = /^\s*[=+\-@]/;
-const neutralizeFormula = (value: string) => (FORMULA_PREFIX.test(value) ? `'${value}` : value);
+// Deliberately stricter than parseNumericText, which ignores spaces and
+// currency symbols anywhere in the cell: only digits, one sign, grouping commas,
+// a decimal part and a trailing % stay unquoted.
+const PLAIN_NUMBER = /^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)%?$/;
+const neutralizeFormula = (value: string) =>
+  FORMULA_PREFIX.test(value) && value.trim() !== "-" && !PLAIN_NUMBER.test(value.trim())
+    ? `'${value}`
+    : value;
 
 export function tableToCsv(columns: string[], rows: string[][]): string {
   const cell = (value: string) => {

@@ -1,27 +1,23 @@
+import { useLingui } from "@lingui/react/macro";
 import { MAX_PASSWORD_LENGTH, PASSWORD_RULES } from "@rakazo/core";
 import { useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
-import {
-  KeyboardAvoidingView,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-} from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { NativeActionButton } from "../../components/native-action-button";
-import { changePassword } from "../../lib/api";
-import { mobileTokens } from "../../lib/appearance";
-import { useI18n } from "../../lib/i18n";
-import { native, useThemedStyles } from "../../lib/native";
-import { useSideInsets } from "../../lib/side-insets";
-import { errorText } from "../../lib/user-error";
+import { useContext, useEffect, useRef, useState } from "react";
+import { KeyboardAvoidingView, Platform, StyleSheet, Text } from "react-native";
+import { NativeActionButton } from "../../components/native/native-action-button";
+import { SettingsGroup, SettingsInputRow } from "../../components/settings/settings-group";
+import { SettingsScreen } from "../../components/settings/settings-screen";
+import { errorText } from "../../lib/api/user-error";
+import { mobileTokens } from "../../lib/appearance/appearance";
+import { changePassword } from "../../lib/auth/api-auth";
+import { CallKeyboardContext } from "../../lib/calls/call-keyboard-context";
+import { endCallBeforeSessionEnd } from "../../lib/calls/call-session";
+import { announceToScreenReader } from "../../lib/native/announce";
+import { useThemedStyles } from "../../lib/native/native";
 
 export default function ChangePassword() {
-  const sideInsets = useSideInsets();
+  const call = useContext(CallKeyboardContext);
   const router = useRouter();
-  const { t } = useI18n();
+  const { t } = useLingui();
   const styles = useThemedStyles(createStyles);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -40,19 +36,23 @@ export default function ChangePassword() {
 
   function close() {
     if (router.canGoBack()) router.back();
-    else router.replace("/account");
+    else router.replace("/profile");
   }
 
   async function save() {
     if (!ready || submitting.current) return;
     if (newPassword !== confirmation) {
-      setError(t("Passwords do not match"));
+      const message = t`Passwords do not match`;
+      setError(message);
+      announceToScreenReader(message);
       return;
     }
     submitting.current = true;
     setPending(true);
     setError(null);
     try {
+      // Hang up while the session still exists, so the server records the call's end.
+      await endCallBeforeSessionEnd();
       await changePassword(currentPassword, newPassword);
       if (!mounted.current) return;
       setCurrentPassword("");
@@ -60,7 +60,10 @@ export default function ChangePassword() {
       setConfirmation("");
       close();
     } catch (cause) {
-      setError(errorText(cause, t("Could not change password")));
+      if (!mounted.current) return;
+      const message = errorText(cause, t`Could not change password`);
+      setError(message);
+      announceToScreenReader(message);
     } finally {
       submitting.current = false;
       setPending(false);
@@ -68,38 +71,34 @@ export default function ChangePassword() {
   }
 
   return (
-    <SafeAreaView edges={["bottom"]} style={styles.screen}>
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={styles.screen}
-      >
-        <ScrollView
-          style={sideInsets}
-          contentInsetAdjustmentBehavior="automatic"
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={styles.content}
-        >
+    <KeyboardAvoidingView
+      enabled={!call}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      style={styles.avoiding}
+    >
+      <SettingsScreen keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+        <SettingsGroup>
           {[
             {
-              label: t("Current password"),
+              label: t`Current password`,
               value: currentPassword,
               onChange: setCurrentPassword,
               current: true,
             },
             {
-              label: t("New password"),
+              label: t`New password`,
               value: newPassword,
               onChange: setNewPassword,
               current: false,
             },
             {
-              label: t("Confirm password"),
+              label: t`Confirm password`,
               value: confirmation,
               onChange: setConfirmation,
               current: false,
             },
           ].map((field) => (
-            <TextInput
+            <SettingsInputRow
               key={field.label}
               accessibilityLabel={field.label}
               autoCapitalize="none"
@@ -111,43 +110,32 @@ export default function ChangePassword() {
               editable={!pending}
               onChangeText={field.onChange}
               placeholder={field.label}
-              placeholderTextColor={native.tertiaryLabel}
               secureTextEntry
-              style={styles.input}
               value={field.value}
             />
           ))}
-          {error ? (
-            <Text accessibilityRole="alert" style={styles.error}>
-              {error}
-            </Text>
-          ) : null}
-          <NativeActionButton
-            busy={pending}
-            disabled={!ready}
-            label={t("Change password")}
-            onPress={() => void save()}
-          />
-        </ScrollView>
-      </KeyboardAvoidingView>
-    </SafeAreaView>
+        </SettingsGroup>
+        {error ? (
+          <Text accessibilityRole="alert" style={styles.error}>
+            {error}
+          </Text>
+        ) : null}
+        <NativeActionButton
+          busy={pending}
+          disabled={!ready}
+          label={t`Change password`}
+          onPress={() => void save()}
+        />
+      </SettingsScreen>
+    </KeyboardAvoidingView>
   );
 }
 
 function createStyles() {
   const tokens = mobileTokens();
   return StyleSheet.create({
-    screen: { flex: 1, backgroundColor: native.page },
-    content: { padding: 20, gap: 12 },
-    input: {
-      minHeight: 48,
-      borderRadius: 12,
-      backgroundColor: native.fill,
-      color: native.label,
-      paddingHorizontal: 14,
-      paddingVertical: 12,
-      fontSize: 16,
-    },
+    avoiding: { flex: 1 },
+    content: { gap: 16 },
     error: { color: tokens.destructive, fontSize: 14 },
   });
 }

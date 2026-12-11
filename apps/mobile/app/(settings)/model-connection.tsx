@@ -1,90 +1,85 @@
-import type {
-  ModelApiProtocol,
-  ModelHeaderRow,
-  ModelOAuthBegin,
-  ThinkingLevel,
-} from "@rakazo/contracts";
+import { ph } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
+import { useListSearch } from "@rakazo/chat-ui/hooks";
+import { useCompatibleModelDiscovery } from "@rakazo/chat-ui/model-discovery";
+import type { ModelApiProtocol, ModelHeaderRow, ThinkingLevel } from "@rakazo/contracts";
 import {
-  CLOUDFLARE_AI_GATEWAY_PROVIDER_ID,
-  cloudflareModelRouting,
-  compatibleConnectionName,
-  connectionDisplayName,
-  DEFAULT_MODEL_CONTEXT_WINDOW,
-  DEFAULT_MODEL_MAX_TOKENS,
-  isCloudflareModelProvider,
-  isOllamaCloudBaseUrl,
-  MAX_MODEL_CONTEXT_WINDOW,
-  MAX_MODEL_MAX_TOKENS,
-  modelHeadersInput,
-  OPENAI_COMPATIBLE_BASE_URL_HINT,
+  compatibleEndpointPresets,
+  matchCompatibleEndpointPreset,
+  modelConnectionNames,
+  modelRoutingDirty,
+  modelRoutingForm,
   OPENAI_COMPATIBLE_PROVIDER_ID,
+  providerDisplayName,
   savedCompatibleEndpointMatches,
 } from "@rakazo/contracts";
 import {
-  clampCatalogThinkingLevel,
   compatibleConnectionReady,
   compatibleModelRows,
-  compatibleThinkingLevels,
   connectionFormFields,
   connectionFormModelId,
-  connectionMaxTokensField,
-  createModelProbe,
-  initialModelProbeState,
+  connectionModels,
+  dataRetentionDirty,
+  modelConnectionFormSecrets,
   modelConnectRequest,
+  pickCliModelId,
+  sameCompatibleModelEndpoint,
+  sanitizeModelConnectionError,
   savedCompatibleModelIds,
-  toggleEnabledModelId,
 } from "@rakazo/core";
-import * as Clipboard from "expo-clipboard";
-import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { localizeModelEntry } from "@rakazo/i18n/model-provider";
+import { useFocusEffect, useIsFocused, useLocalSearchParams, useRouter } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AccessibilityInfo,
   ActivityIndicator,
   Alert,
   Keyboard,
   Linking,
-  Pressable,
   ScrollView,
-  StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { HeaderRowsEditor } from "../../components/header-rows-editor";
-import { MenuPickerMenu } from "../../components/menu-picker";
-import { NativeActionButton } from "../../components/native-action-button";
-import { NativeSwitch } from "../../components/native-switch";
-import { Checkmark } from "../../components/row-accessories";
-import { SettingsRow } from "../../components/settings-group";
-import type { MobileMe, MobileModel, MobileModelCredential } from "../../lib/api";
-import { mobileTokens } from "../../lib/appearance";
-import { useI18n } from "../../lib/i18n";
+import { CliConnectionSection } from "../../components/models/cli-connection-section";
+import { CompatibleEndpointForm } from "../../components/models/compatible-endpoint-form";
+import { ConnectionModelList } from "../../components/models/connection-model-list";
+import { DisclosureRow } from "../../components/models/model-connection-fields";
+import { createModelsStyles } from "../../components/models/model-connection-styles";
+import { NativeActionButton } from "../../components/native/native-action-button";
+import { NativeSymbol } from "../../components/native/native-symbol";
 import {
-  cancelModelOAuthAttempt,
-  finishModelOAuthAttempt,
-  waitForModelOAuth,
-} from "../../lib/model-auth";
+  SettingsGroup,
+  SettingsRow,
+  SettingsSwitch,
+} from "../../components/settings/settings-group";
+import { MenuPicker } from "../../components/ui/menu-picker";
+import type { MobileMe, MobileModel, MobileModelCredential } from "../../lib/api/mobile-types";
+import { errorText } from "../../lib/api/user-error";
+import { useSubscriptionSignIn } from "../../lib/auth/use-subscription-sign-in";
+import { useSideInsets } from "../../lib/layout/side-insets";
 import {
   MODEL_CONNECT_TIMEOUT_MS,
   modelConnectionRequest,
-} from "../../lib/model-connection-request";
-import { native, useThemedStyles } from "../../lib/native";
-import { ACCOUNT_SETTINGS, settingsRpc } from "../../lib/settings-target";
-import { thinkingLevelLabel } from "../../lib/thinking-level";
-import { errorText } from "../../lib/user-error";
+} from "../../lib/models/model-connection-request";
+import { useConfirmModelDisconnect } from "../../lib/models/model-disconnect";
+import { analyticsClient } from "../../lib/native/analytics-surface";
+import { native, useThemedStyles } from "../../lib/native/native";
+import { useScreenHeader } from "../../lib/navigation/screen-header";
+import { ACCOUNT_SETTINGS, settingsRpc } from "../../lib/query/settings-target";
 
 type ModelSelection = {
   modelId?: string;
 };
 
-type FeedbackAnchor = "probe" | "model" | "connection" | "limits";
+type FeedbackAnchor = "model" | "connection";
 
 /** Connects or manages one provider for the model list that opened it. */
 export default function ModelConnection() {
+  const sideInsets = useSideInsets();
   const styles = useThemedStyles(createModelsStyles);
   const router = useRouter();
-  const navigation = useNavigation();
   const { requestId = "" } = useLocalSearchParams<{ requestId?: string }>();
   const [request] = useState(() => modelConnectionRequest(requestId));
   const makeDefault = request?.makeDefault ?? false;
@@ -94,50 +89,68 @@ export default function ModelConnection() {
   // A new connection is managed by its id once it is saved, so later saves update it.
   const [credentialId, setCredentialId] = useState(request?.credentialId ?? null);
   const credentialIdRef = useRef(credentialId);
+  const confirmModelDisconnect = useConfirmModelDisconnect();
   credentialIdRef.current = credentialId;
-  const { t } = useI18n();
+  const { t } = useLingui();
   const [catalog, setCatalog] = useState<MobileModel[]>([]);
   const [credentials, setCredentials] = useState<MobileModelCredential[]>([]);
   const [me, setMe] = useState<MobileMe | null>(null);
   const provider = request?.provider ?? "";
   // The provider whose optional personal-key form is open.
-  const [ownKeyProvider, setOwnKeyProvider] = useState<string | null>(null);
+  const [ownKeyProvider, setOwnKeyProvider] = useState<string | null>(
+    request?.auth === "key" ? request.provider : null,
+  );
   const [modelId, setModelId] = useState("");
   const [enabledModelIds, setEnabledModelIds] = useState<string[]>([]);
   const [apiKey, setApiKey] = useState("");
   const [accountId, setAccountId] = useState("");
   const [gatewayId, setGatewayId] = useState("");
+  const [projectId, setProjectId] = useState("");
+  const [region, setRegion] = useState("global");
+  const [zeroDataRetention, setZeroDataRetention] = useState(false);
   const [baseUrl, setBaseUrl] = useState("");
   const [apiProtocol, setApiProtocol] = useState<ModelApiProtocol>("chat-completions");
   const [headerRows, setHeaderRows] = useState<ModelHeaderRow[] | null>(null);
-  const [reasoning, setReasoning] = useState(false);
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | null>(null);
-  const [maxTokens, setMaxTokens] = useState(String(DEFAULT_MODEL_MAX_TOKENS));
-  const [contextWindow, setContextWindow] = useState(String(DEFAULT_MODEL_CONTEXT_WINDOW));
-  const [supportsImages, setSupportsImages] = useState(false);
-  const [maxImagesPerPrompt, setMaxImagesPerPrompt] = useState("");
-  const [showEndpointHelp, setShowEndpointHelp] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showModelPicker, setShowModelPicker] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
-  const [{ models: probeModels, probing }, setProbe] = useState(initialModelProbeState);
-  const [modelProbe] = useState(() => createModelProbe(setProbe));
-  const resetOpenAiCompatibleProbe = modelProbe.reset;
-  const [oauth, setOauth] = useState<ModelOAuthBegin | null>(null);
-  const [pasteCode, setPasteCode] = useState("");
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<"connect" | "disconnect" | null>(null);
-  const [oauthPending, setOauthPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const credential = credentials.find((entry) => entry.id === credentialId);
+  const focused = useIsFocused();
+  const isOpenAiCompatible = provider === OPENAI_COMPATIBLE_PROVIDER_ID;
+  const endpointPresets = isOpenAiCompatible ? compatibleEndpointPresets(catalog) : [];
+  const endpointPreset = matchCompatibleEndpointPreset(
+    endpointPresets,
+    request?.baseUrl ?? credential?.baseUrl,
+  );
+  const matchedEndpoint = matchCompatibleEndpointPreset(endpointPresets, baseUrl);
+  const compatibleKeyRequired = Boolean(matchedEndpoint);
+  const {
+    discoverModels,
+    modelProbe,
+    probeError,
+    probeModels,
+    probing,
+    resetOpenAiCompatibleProbe,
+  } = useCompatibleModelDiscovery(
+    focused && isOpenAiCompatible
+      ? { baseUrl, apiKey, apiProtocol, headerRows, preset: matchedEndpoint, credential }
+      : null,
+    {
+      request: (input) =>
+        rpc("models/probeOpenAiCompatible", input, { timeoutMs: MODEL_CONNECT_TIMEOUT_MS }),
+      errorMessage: (err) => connectionErrorText(err, t`Could not reach this model server`),
+    },
+  );
 
   const meRef = useRef<MobileMe | null>(null);
   meRef.current = me;
   const [feedbackAnchor, setFeedbackAnchor] = useState<FeedbackAnchor>("connection");
-  const oauthAbortRef = useRef<AbortController | null>(null);
-  const oauthLoginIdRef = useRef<string | null>(null);
-  const oauthCodeSubmittingRef = useRef(false);
-  const [codeCopied, setCodeCopied] = useState(false);
-  const codeCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   function publishFeedback(
     anchor: FeedbackAnchor,
@@ -146,10 +159,9 @@ export default function ModelConnection() {
     const nextError = next.error ?? null;
     setFeedbackAnchor(anchor);
     setError(nextError);
-    setSavedNotice(next.notice === t("Saved.") ? next.notice : null);
+    setSavedNotice(next.notice ?? null);
     const message = nextError ?? next.notice ?? null;
     // VoiceOver keeps focus on the tapped button, so speak the result from here.
-    // Saved limits also show their result beside the button that was pressed.
     if (message) AccessibilityInfo.announceForAccessibility(message);
   }
 
@@ -159,48 +171,19 @@ export default function ModelConnection() {
     setSavedNotice(null);
   }
 
-  const copyOAuthCode = useCallback((code: string) => {
-    void Clipboard.setStringAsync(code)
-      .then(() => {
-        setCodeCopied(true);
-        if (codeCopiedTimerRef.current) clearTimeout(codeCopiedTimerRef.current);
-        codeCopiedTimerRef.current = setTimeout(() => setCodeCopied(false), 1600);
-      })
-      .catch(() => undefined);
-  }, []);
-
-  const cancelOAuth = useCallback(() => {
-    const loginId = oauthLoginIdRef.current;
-    oauthLoginIdRef.current = null;
-    cancelModelOAuthAttempt(oauthAbortRef, () => {
-      setOauth(null);
-      setOauthPending(false);
-    });
-    if (loginId) void rpc("models/cancelOAuth", { loginId }).catch(() => undefined);
-  }, [rpc]);
-
-  const cancelInFlightWork = useCallback(() => {
-    modelProbe.invalidate();
-    cancelOAuth();
-    if (codeCopiedTimerRef.current) clearTimeout(codeCopiedTimerRef.current);
-  }, [cancelOAuth, modelProbe]);
-
-  useEffect(
-    () => () => {
-      cancelInFlightWork();
-    },
-    [cancelInFlightWork],
-  );
+  const loadGeneration = useRef(0);
 
   const load = useCallback(
     async (preferred: ModelSelection = {}) => {
-      if (!request) throw new Error(t("Could not load model settings"));
+      if (!request) throw new Error(t`Could not load model settings`);
+      const generation = ++loadGeneration.current;
       setError(null);
       const [nextMe, nextCatalog, nextCredentials] = await Promise.all([
         rpc("me"),
         rpc("models/list"),
         rpc("models/credentials"),
       ]);
+      if (generation !== loadGeneration.current) return nextMe;
       const nextProvider = request.provider;
       const nextCredential = nextCredentials.find((entry) => entry.id === credentialIdRef.current);
       const nextModel = connectionFormModelId({
@@ -227,82 +210,167 @@ export default function ModelConnection() {
       setEnabledModelIds(fields.enabledModelIds);
       setBaseUrl(fields.baseUrl);
       setApiProtocol(fields.apiProtocol);
-      setReasoning(fields.reasoning);
       setThinkingLevel(fields.thinkingLevel);
-      setMaxTokens(fields.maxTokens);
-      setContextWindow(fields.contextWindow);
-      setSupportsImages(fields.supportsImages);
-      setMaxImagesPerPrompt(fields.maxImagesPerPrompt);
       setAccountId(fields.accountId);
       setGatewayId(fields.gatewayId);
+      setProjectId(fields.projectId ?? "");
+      setRegion(fields.region ?? "global");
+      setZeroDataRetention(fields.zeroDataRetention ?? false);
       return nextMe;
     },
-    [request, rpc, t],
+    [request, resetOpenAiCompatibleProbe, rpc, t],
+  );
+
+  function adoptSavedCredential(saved: MobileModelCredential) {
+    ++loadGeneration.current;
+    setCredentials((current) => [...current.filter((entry) => entry.id !== saved.id), saved]);
+  }
+
+  const modelsForProvider = catalog.filter((entry) => entry.provider === provider);
+  const selected = modelsForProvider.find((entry) => entry.id === modelId) ?? modelsForProvider[0];
+  const signInSetup = selected?.signInSetup;
+  const {
+    oauth,
+    pasteCode,
+    setPasteCode,
+    oauthPending,
+    cancelOAuth,
+    leaveSignIn,
+    openSignInPage,
+    startSubscriptionSignIn,
+    submitOAuthCode,
+  } = useSubscriptionSignIn({
+    rpc,
+    selected,
+    thinkingLevel,
+    makeDefault,
+    scope: target.scope,
+    credentialIdRef,
+    setCredentialId,
+    onSaved: adoptSavedCredential,
+    modelId,
+    load,
+    finishConnecting: finishSaved,
+    publishFeedback,
+    clearFeedback,
+  });
+
+  async function openSignInSetup(url: string) {
+    clearFeedback();
+    try {
+      await Linking.openURL(url);
+    } catch {
+      publishFeedback("connection", { error: t`Could not open security settings. Try again.` });
+    }
+  }
+
+  const cancelInFlightWork = useCallback(() => {
+    modelProbe.invalidate();
+    leaveSignIn();
+  }, [leaveSignIn, modelProbe]);
+
+  useEffect(
+    () => () => {
+      cancelInFlightWork();
+    },
+    [cancelInFlightWork],
   );
 
   useFocusEffect(
     useCallback(() => {
-      void load()
-        .catch((err: unknown) =>
-          publishFeedback("connection", {
-            error: errorText(err, t("Could not load model settings")),
-          }),
-        )
-        .finally(() => setLoading(false));
-      return cancelInFlightWork;
+      let active = true;
+      const pendingLoad = load();
+      const generation = loadGeneration.current;
+      const isCurrent = () => active && generation === loadGeneration.current;
+      void pendingLoad
+        .catch((err: unknown) => {
+          if (isCurrent()) {
+            publishFeedback("connection", {
+              error: errorText(err, t`Could not load model settings`),
+            });
+          }
+        })
+        .finally(() => {
+          if (isCurrent()) setLoading(false);
+        });
+      return () => {
+        active = false;
+        cancelInFlightWork();
+      };
     }, [cancelInFlightWork, load]),
   );
 
-  const modelsForProvider = catalog.filter((entry) => entry.provider === provider);
-  const selected = modelsForProvider.find((entry) => entry.id === modelId) ?? modelsForProvider[0];
-  const credential = credentials.find((entry) => entry.id === credentialId);
-  const providerName = selected?.providerName ?? selected?.provider ?? "";
+  const selectedEntry = localizeModelEntry(selected ?? { provider, providerName: "" });
   const selectedProviderLabel = credential
-    ? connectionDisplayName(credential, providerName)
-    : compatibleConnectionName(baseUrl, providerName);
-  useLayoutEffect(() => {
-    if (selectedProviderLabel) navigation.setOptions({ title: selectedProviderLabel });
-  }, [navigation, selectedProviderLabel]);
-  const isOpenAiCompatible = provider === OPENAI_COMPATIBLE_PROVIDER_ID;
-  const isCloudflareGateway = provider === CLOUDFLARE_AI_GATEWAY_PROVIDER_ID;
-  const isCloudflare = isCloudflareModelProvider(provider);
-  const cloudflareRoutingReady =
-    !isCloudflare || cloudflareModelRouting({ provider, accountId, gatewayId }) !== undefined;
+    ? modelConnectionNames(selectedEntry, credential).connectionName
+    : (endpointPreset?.name ?? providerDisplayName(selectedEntry));
+  const { needsRouting, needsGateway, needsProject, routingReady } = modelRoutingForm(
+    selected?.routingFields,
+    {
+      accountId,
+      gatewayId,
+      projectId,
+      region,
+    },
+    credential,
+  );
   const compatibleRows = compatibleModelRows(
     savedCompatibleModelIds(credential, baseUrl),
     enabledModelIds,
     probeModels,
   );
-  const acceptsKey = selected?.auth !== "oauth";
-  const subscriptionSignIn = selected?.signIn !== undefined;
-  const reasoningEffortValue = thinkingLevel ? thinkingLevelLabel(thinkingLevel, t) : t("Default");
+  const search = useListSearch(compatibleRows, {
+    text: (id) => id,
+    id: (id) => id,
+    selectedIds: [modelId, ...enabledModelIds],
+  });
+  const acceptsKey =
+    selected?.auth !== "oauth" &&
+    selected?.auth !== "cli" &&
+    (Boolean(credential) || request?.auth !== "sign-in");
+  const isCli = selected?.auth === "cli";
+  const onCliModelsLoaded = useCallback((ids: string[], defaultModelId?: string) => {
+    setEnabledModelIds(ids);
+    setModelId((current) => pickCliModelId(ids, current, defaultModelId));
+  }, []);
+  const subscriptionSignIn =
+    selected?.signIn !== undefined && (Boolean(credential) || request?.auth !== "key");
   const busy = pending !== null || oauthPending;
-  const effectiveBaseUrl = baseUrl.trim();
   const openAiCompatibleReady = compatibleConnectionReady({
     apiKey,
     baseUrl,
     modelId,
     headerRows,
     credential,
+    keyRequired: compatibleKeyRequired,
   });
-  const limitsDirty = maxTokens !== connectionMaxTokensField(provider, credential?.maxTokens);
+  const retentionDirty =
+    selected !== undefined && dataRetentionDirty(selected, zeroDataRetention, credential);
   const gatewayDirty =
-    accountId.trim() !== (credential?.accountId ?? "") ||
-    gatewayId.trim() !== (credential?.gatewayId ?? "");
-  const gatewayOnlySave = isCloudflare && Boolean(credential) && !apiKey.trim();
-  const protocolChoices: { key: ModelApiProtocol; label: string }[] = [
-    { key: "chat-completions", label: t("Chat Completions") },
-    { key: "responses", label: t("Responses") },
-    { key: "anthropic-messages", label: t("Anthropic Messages") },
-  ];
-  const apiProtocolLabel = protocolChoices.find((choice) => choice.key === apiProtocol)?.label;
+    modelRoutingDirty({ accountId, gatewayId, projectId, region }, credential) || retentionDirty;
+  const gatewayOnlySave = (needsRouting || retentionDirty) && Boolean(credential) && !apiKey.trim();
+  useScreenHeader({
+    title: selectedProviderLabel || undefined,
+    action:
+      isOpenAiCompatible && selected
+        ? {
+            label: t`Save`,
+            disabled: !openAiCompatibleReady,
+            busy,
+            onPress: () => void connectKey(),
+          }
+        : null,
+  });
 
   function updateBaseUrl(nextBaseUrl: string) {
     setBaseUrl(nextBaseUrl);
+    if (sameCompatibleModelEndpoint(baseUrl, nextBaseUrl)) return;
+    // A typed key belongs to the endpoint it was entered for.
+    if (baseUrl.trim()) setApiKey("");
     setHeaderRows(null);
     // A new endpoint starts with no model or ticks; the saved endpoint gets its saved ones back.
     setEnabledModelIds(savedCompatibleModelIds(credential, nextBaseUrl));
-    stageCompatibleModelId(
+    setModelId(
       savedCompatibleEndpointMatches(nextBaseUrl, credential?.baseUrl)
         ? (credential?.modelId ?? "")
         : "",
@@ -313,93 +381,50 @@ export default function ModelConnection() {
 
   function updateApiProtocol(nextProtocol: ModelApiProtocol) {
     setApiProtocol(nextProtocol);
-    setThinkingLevel(
-      clampCatalogThinkingLevel(
-        thinkingLevel,
-        reasoning ? compatibleThinkingLevels(nextProtocol) : [],
-      ) as ThinkingLevel | null,
-    );
     resetOpenAiCompatibleProbe();
     clearFeedback();
   }
 
   function updateApiKey(nextApiKey: string) {
     setApiKey(nextApiKey);
-    resetOpenAiCompatibleProbe();
+    if (!matchedEndpoint?.publicModels && nextApiKey.trim() !== apiKey.trim()) {
+      resetOpenAiCompatibleProbe();
+    }
     clearFeedback();
   }
 
-  async function probeServerModels() {
-    if (!baseUrl.trim()) return;
-    Keyboard.dismiss();
-    clearFeedback();
-    await modelProbe.probe({
-      baseUrl,
-      apiKey,
-      request: (input) =>
-        rpc(
-          "models/probeOpenAiCompatible",
-          {
-            ...input,
-            apiProtocol,
-            headers: modelHeadersInput(headerRows),
-            credentialId: credential?.id,
-          },
-          { timeoutMs: MODEL_CONNECT_TIMEOUT_MS },
-        ),
-      onSuccess: (models) => {
-        const next = modelId.trim() || models[0] || "";
-        if (next !== modelId) stageCompatibleModelId(next);
-        else setModelId(next);
-        publishFeedback("probe", {
-          notice:
-            models.length === 0
-              ? t("Server found. Enter a model name.")
-              : models.length === 1
-                ? t("Found {count} model.", { count: 1 })
-                : t("Found {count} models.", { count: models.length }),
-        });
-      },
-      onError: (err) =>
-        publishFeedback("probe", {
-          error: errorText(err, t("Could not reach this model server")),
-        }),
-    });
+  function connectionErrorText(err: unknown, fallback: string): string {
+    return sanitizeModelConnectionError(
+      errorText(err, fallback),
+      modelConnectionFormSecrets({ apiKey, headerRows }),
+    );
   }
 
   async function disconnectCredential() {
-    if (!selected || !credential) return;
+    if (!credential) return;
     cancelOAuth();
     clearFeedback();
     setPending("disconnect");
     try {
-      await rpc("models/disconnect", { provider: selected.provider, credentialId: credential.id });
+      await rpc("models/disconnect", {
+        provider: selected?.provider ?? credential.provider,
+        credentialId: credential.id,
+      });
       publishFeedback("connection", {
-        notice: t("Disconnected {provider}.", { provider: selectedProviderLabel }),
+        notice: t`Disconnected ${ph({ provider: selectedProviderLabel })}.`,
       });
       router.back();
     } catch (err) {
       publishFeedback("connection", {
-        error: errorText(err, t("Could not disconnect this provider")),
+        error: errorText(err, t`Could not disconnect this provider`),
       });
     } finally {
       setPending(null);
     }
   }
 
-  function stageCompatibleModelId(nextModelId: string) {
-    setModelId(nextModelId);
-    setThinkingLevel(
-      clampCatalogThinkingLevel(
-        credential?.modelId === nextModelId ? credential.thinkingLevel : null,
-        reasoning ? compatibleThinkingLevels(apiProtocol) : [],
-      ) as ThinkingLevel | null,
-    );
-  }
-
-  async function connectKey(limitsOnly = false) {
+  async function connectKey() {
     if (!selected) return;
-    const anchor = limitsOnly ? "limits" : "connection";
     const connect = modelConnectRequest({
       form: {
         apiKey,
@@ -408,75 +433,56 @@ export default function ModelConnection() {
         baseUrl,
         apiProtocol,
         headerRows,
-        reasoning,
         thinkingLevel,
-        maxTokens,
-        contextWindow,
-        supportsImages,
-        maxImagesPerPrompt,
         accountId,
         gatewayId,
+        projectId,
+        region,
+        zeroDataRetention,
       },
       selected,
       credential,
       credentialId: credentialIdRef.current,
-      settingsOnly: limitsOnly,
       makeDefault: { makeDefault, scope: target.scope },
     });
     if (connect.status === "incomplete") return;
-    // Drop the previous result before the limit check so it cannot sit beside the new one.
     Keyboard.dismiss();
     clearFeedback();
-    setFeedbackAnchor(anchor);
-    if (connect.status === "invalid") {
-      publishFeedback(anchor, {
-        error:
-          connect.field === "maxTokens"
-            ? t("Enter a whole number from 1 to {max} for maximum output tokens.", {
-                max: MAX_MODEL_MAX_TOKENS,
-              })
-            : connect.field === "maxImagesPerPrompt"
-              ? t("Enter a whole number from 1 to 1000 for the image limit.")
-              : t("Enter a whole number from 1 to {max} for the context limit.", {
-                  max: MAX_MODEL_CONTEXT_WINDOW,
-                }),
-      });
-      return;
-    }
-    const { savingLimitOnly, activeModelId } = connect;
+    const { savingWithoutKey, activeModelId } = connect;
     setPending("connect");
     try {
-      const saved = await rpc("models/connect", connect.input, {
-        timeoutMs: MODEL_CONNECT_TIMEOUT_MS,
-      });
+      const saved = await rpc(
+        "models/connect",
+        { ...connect.input, ...analyticsClient() },
+        { timeoutMs: MODEL_CONNECT_TIMEOUT_MS },
+      );
+      adoptSavedCredential(saved);
       credentialIdRef.current = saved.id;
       setCredentialId(saved.id);
-      if (!limitsOnly) setApiKey("");
-      if (!savingLimitOnly && (await finishConnecting(activeModelId, saved.id))) return;
-      await load({ modelId });
-      publishFeedback(anchor, { notice: t("Saved.") });
+      setHeaderRows(null);
+      setApiKey("");
+      let refreshGeneration = loadGeneration.current;
+      try {
+        if (!savingWithoutKey && (await finishSaved(activeModelId, saved.id))) return;
+        const refresh = load({ modelId });
+        refreshGeneration = loadGeneration.current;
+        await refresh;
+        if (refreshGeneration !== loadGeneration.current) return;
+        publishFeedback("connection", { notice: t`Saved.` });
+      } catch (err) {
+        if (refreshGeneration !== loadGeneration.current) return;
+        publishFeedback("connection", {
+          error: errorText(err, t`Could not load model settings`),
+        });
+      }
     } catch (err) {
-      publishFeedback(anchor, {
-        error: errorText(err, t("Could not connect this provider")),
-      });
+      const message = connectionErrorText(err, t`Could not connect this provider`);
+      // The compatible form saves from the header, out of sight of its message.
+      if (isOpenAiCompatible) Alert.alert(message);
+      publishFeedback("connection", { error: message });
     } finally {
       setPending(null);
     }
-  }
-
-  async function finishSubscriptionSignIn(loginId: string, controller: AbortController) {
-    await waitForModelOAuth(loginId, controller.signal, rpc);
-    if (controller.signal.aborted) return;
-    const saved = await rpc("models/finishOAuth", { loginId }, { signal: controller.signal });
-    if (controller.signal.aborted) return;
-    oauthLoginIdRef.current = null;
-    credentialIdRef.current = saved.id;
-    setCredentialId(saved.id);
-    setOauth(null);
-    if (await finishConnecting(selected?.id ?? modelId, saved.id)) return;
-    await load({ modelId });
-    if (controller.signal.aborted) return;
-    publishFeedback("connection", { notice: t("Saved.") });
   }
 
   /** A connect started from a picker continues in that slot's picker for this connection. */
@@ -495,93 +501,16 @@ export default function ModelConnection() {
     return true;
   }
 
-  async function startSubscriptionSignIn() {
-    if (!selected) return;
-    clearFeedback();
-    setOauthPending(true);
-    const controller = new AbortController();
-    oauthAbortRef.current = controller;
-    let waitingForCode = false;
-    try {
-      const started = await rpc(
-        "models/beginOAuth",
-        {
-          provider: selected.provider,
-          modelId: selected.id,
-          thinkingLevel: clampCatalogThinkingLevel(
-            thinkingLevel,
-            selected.thinkingLevels,
-          ) as ThinkingLevel | null,
-          makeDefault,
-          scope: target.scope,
-          label: selected.providerName ?? selected.provider,
-          credentialId: credentialIdRef.current,
-          codePage: true,
-        },
-        { signal: controller.signal },
-      );
-      if (controller.signal.aborted) return;
-      oauthLoginIdRef.current = started.loginId;
-      setPasteCode("");
-      setOauth(started);
-      await Linking.openURL(started.verificationUri);
-      waitingForCode = started.mode === "auth-url";
-      if (!waitingForCode) await finishSubscriptionSignIn(started.loginId, controller);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      const loginId = oauthLoginIdRef.current;
-      oauthLoginIdRef.current = null;
-      if (loginId) void rpc("models/cancelOAuth", { loginId }).catch(() => undefined);
-      publishFeedback("connection", {
-        error: errorText(err, t("Could not start sign-in")),
-      });
-      setOauth(null);
-    } finally {
-      if (!waitingForCode) {
-        finishModelOAuthAttempt(oauthAbortRef, controller, () => setOauthPending(false));
-      }
-    }
-  }
-
-  async function submitOAuthCode() {
-    if (oauth?.mode !== "auth-url" || oauthCodeSubmittingRef.current) return;
-    const controller = oauthAbortRef.current;
-    const code = pasteCode.trim();
-    if (!controller || !code) return;
-    oauthCodeSubmittingRef.current = true;
-    setPasteCode("");
-    clearFeedback();
-    let submitted = false;
-    let retryable = false;
-    try {
-      await rpc(
-        "models/submitOAuthCode",
-        { loginId: oauth.loginId, code },
-        {
-          signal: controller.signal,
-        },
-      );
-      submitted = true;
-      await finishSubscriptionSignIn(oauth.loginId, controller);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      if (submitted) {
-        oauthLoginIdRef.current = null;
-        setOauth(null);
-        void rpc("models/cancelOAuth", { loginId: oauth.loginId }).catch(() => undefined);
-      } else {
-        retryable = true;
-        setPasteCode(code);
-      }
-      publishFeedback("connection", {
-        error: errorText(err, t("Could not finish sign-in")),
-      });
-    } finally {
-      oauthCodeSubmittingRef.current = false;
-      if (!retryable) {
-        finishModelOAuthAttempt(oauthAbortRef, controller, () => setOauthPending(false));
-      }
-    }
+  /** A connection saved for another screen, by sign-in or key, continues there. */
+  async function finishSaved(
+    connectedModelId: string,
+    connectedCredentialId: string,
+  ): Promise<boolean> {
+    if (!request?.onSaved) return finishConnecting(connectedModelId, connectedCredentialId);
+    if (modelConnectionRequest(requestId) !== request) return true;
+    request.onSaved(connectedCredentialId);
+    router.back();
+    return true;
   }
 
   const feedback = error ? (
@@ -590,40 +519,8 @@ export default function ModelConnection() {
     <Text style={styles.secondary}>{savedNotice}</Text>
   ) : null;
 
-  function disclosureRow(label: string, expanded: boolean, onPress: () => void) {
-    return (
-      <View style={styles.card}>
-        <SettingsRow
-          title={label}
-          accessibilityRole="button"
-          accessibilityState={{ expanded }}
-          chevron={expanded ? "down" : "right"}
-          onPress={onPress}
-        />
-      </View>
-    );
-  }
-
-  function limitField(
-    label: string,
-    value: string,
-    onChangeText: (next: string) => void,
-    maxLength: number,
-  ) {
-    return (
-      <View>
-        <Text style={styles.sectionTitle}>{label}</Text>
-        <TextInput
-          accessibilityLabel={label}
-          editable={!busy}
-          keyboardType="number-pad"
-          maxLength={maxLength}
-          onChangeText={onChangeText}
-          style={styles.keyInput}
-          value={value}
-        />
-      </View>
-    );
+  function toggleAdvanced() {
+    setShowAdvanced((visible) => !visible);
   }
 
   const savedHeaderEndpointMatches = savedCompatibleEndpointMatches(baseUrl, credential?.baseUrl);
@@ -639,244 +536,27 @@ export default function ModelConnection() {
     clearFeedback();
   }
 
-  const compatConfig = isOpenAiCompatible ? (
-    <>
-      <Text style={styles.sectionTitle}>{t("Server URL")}</Text>
-      <TextInput
-        accessibilityLabel={t("OpenAI-compatible server URL")}
-        autoCapitalize="none"
-        autoCorrect={false}
-        editable={!busy}
-        onChangeText={updateBaseUrl}
-        placeholder={t("http://127.0.0.1:8000/v1")}
-        placeholderTextColor={native.tertiaryLabel}
-        style={styles.keyInput}
-        value={baseUrl}
-      />
-      <NativeActionButton
-        disabled={busy || probing || !effectiveBaseUrl}
-        fill
-        label={probing ? t("Finding…") : t("Find models")}
-        onPress={() => void probeServerModels()}
-        prominence="secondary"
-        style={{ marginTop: 12 }}
-      />
-      {!isOllamaCloudBaseUrl(baseUrl) ? (
-        <>
-          {disclosureRow(t("Setup help"), showEndpointHelp, () =>
-            setShowEndpointHelp((visible) => !visible),
-          )}
-          {showEndpointHelp ? (
-            <Text style={styles.hint}>{t(OPENAI_COMPATIBLE_BASE_URL_HINT)}</Text>
-          ) : null}
-        </>
-      ) : null}
-      <MenuPickerMenu
-        label={t("Protocol")}
-        choices={protocolChoices}
-        value={apiProtocol}
-        disabled={busy}
-        onChange={(value) => {
-          updateApiProtocol(value as ModelApiProtocol);
-        }}
-      >
-        <View>
-          <SettingsRow
-            title={t("Protocol")}
-            value={apiProtocolLabel}
-            chevron="down"
-            accessibilityRole="button"
-            accessible
-            accessibilityLabel={t("Protocol")}
-            accessibilityState={{ disabled: busy }}
-            accessibilityValue={{ text: apiProtocolLabel }}
-          />
-        </View>
-      </MenuPickerMenu>
-      {feedbackAnchor === "probe" ? feedback : null}
-      <Text style={[styles.sectionTitle, { marginTop: 12 }]}>{t("Model")}</Text>
-      {/* The switches stay visible while the default is "Other model…" or a typed id. */}
-      {compatibleRows.length ? (
-        <View style={styles.card}>
-          {compatibleRows.map((entry) => (
-            // The switch sits beside the radio, not inside it: an accessible
-            // Pressable would merge it into the row and hide it from VoiceOver.
-            <View key={entry} style={styles.modelRow}>
-              <Pressable
-                accessibilityRole="radio"
-                accessibilityState={{ selected: entry === modelId }}
-                disabled={probing}
-                onPress={() => stageCompatibleModelId(entry)}
-                style={({ pressed }) => [
-                  styles.modelRowChoice,
-                  probing && styles.disabled,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Text style={styles.modelLabel}>{entry}</Text>
-                {entry === modelId ? <Checkmark /> : null}
-              </Pressable>
-              <NativeSwitch
-                accessibilityLabel={entry}
-                value={entry === modelId || enabledModelIds.includes(entry)}
-                onValueChange={(value) =>
-                  setEnabledModelIds((current) => toggleEnabledModelId(current, entry, value))
-                }
-                disabled={busy || entry === modelId}
-              />
-            </View>
-          ))}
-          {compatibleRows.includes(modelId) ? (
-            <Pressable
-              accessibilityRole="radio"
-              accessibilityState={{ selected: false }}
-              disabled={probing}
-              onPress={() => stageCompatibleModelId("")}
-              style={({ pressed }) => [
-                styles.modelRow,
-                probing && styles.disabled,
-                pressed && styles.pressed,
-              ]}
-            >
-              <Text style={styles.modelLabel}>{t("Other model…")}</Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-      {compatibleRows.includes(modelId) ? null : (
-        <>
-          <TextInput
-            accessibilityLabel={t("Model id")}
-            autoCapitalize="none"
-            autoCorrect={false}
-            editable={!busy && !probing}
-            onChangeText={stageCompatibleModelId}
-            placeholder={t("exact-model-id")}
-            placeholderTextColor={native.tertiaryLabel}
-            style={styles.keyInput}
-            value={modelId}
-          />
-          {probeModels.length ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => stageCompatibleModelId(probeModels[0] ?? "")}
-              style={({ pressed }) => [pressed && styles.pressed]}
-            >
-              <Text style={styles.textAction}>{t("Use a found model")}</Text>
-            </Pressable>
-          ) : null}
-        </>
-      )}
-      {disclosureRow(t("Advanced"), showAdvanced, () => setShowAdvanced((visible) => !visible))}
-      {showAdvanced ? (
-        <>
-          <View style={styles.card}>
-            <View style={styles.modelRow}>
-              <Text style={styles.modelLabel}>{t("Supports thinking")}</Text>
-              <NativeSwitch
-                accessibilityLabel={t("Supports thinking")}
-                value={reasoning}
-                onValueChange={(value) => {
-                  setReasoning(value);
-                  if (!value) setThinkingLevel(null);
-                }}
-                disabled={busy}
-              />
-            </View>
-            {reasoning ? (
-              <MenuPickerMenu
-                label={t("Reasoning effort")}
-                choices={[
-                  { key: "", label: t("Default") },
-                  ...compatibleThinkingLevels(apiProtocol).map((level) => ({
-                    key: level,
-                    label: thinkingLevelLabel(level, t),
-                  })),
-                ]}
-                value={thinkingLevel ?? ""}
-                disabled={busy}
-                onChange={(value) => setThinkingLevel((value || null) as ThinkingLevel | null)}
-              >
-                <View>
-                  <SettingsRow
-                    title={t("Reasoning effort")}
-                    value={reasoningEffortValue}
-                    chevron="down"
-                    accessibilityRole="button"
-                    accessible
-                    accessibilityLabel={t("Reasoning effort")}
-                    accessibilityState={{ disabled: busy }}
-                    accessibilityValue={{ text: reasoningEffortValue }}
-                  />
-                </View>
-              </MenuPickerMenu>
-            ) : null}
-            <View style={[styles.modelRow, styles.singleRow]}>
-              <Text style={styles.modelLabel}>{t("Supports images")}</Text>
-              <NativeSwitch
-                accessibilityLabel={t("Supports images")}
-                value={supportsImages}
-                onValueChange={setSupportsImages}
-                disabled={busy}
-              />
-            </View>
-          </View>
-          <HeaderRowsEditor
-            rows={visibleHeaderRows}
-            onChange={changeHeaderRows}
-            disabled={busy}
-            savedValuePlaceholder={(row) =>
-              savedHeaderEndpointMatches && (credential?.headerNames?.includes(row.name) ?? false)
-            }
-          />
-          {limitField(
-            t("Context limit"),
-            contextWindow,
-            setContextWindow,
-            String(MAX_MODEL_CONTEXT_WINDOW).length,
-          )}
-          {limitField(
-            t("Maximum output tokens"),
-            maxTokens,
-            (value) => {
-              setMaxTokens(value);
-              clearFeedback();
-            },
-            String(MAX_MODEL_MAX_TOKENS).length,
-          )}
-          {supportsImages
-            ? limitField(
-                t("Maximum images per request"),
-                maxImagesPerPrompt,
-                setMaxImagesPerPrompt,
-                4,
-              )
-            : null}
-        </>
-      ) : null}
-    </>
-  ) : null;
-
   const serverCredentialsNote = (
     <Text style={styles.secondary}>
-      {t("Uses this server's own {source} credentials to access {provider}.", {
-        source: me?.hostCredentialSource ?? "",
-        provider: selected?.providerName ?? provider,
-      })}
+      {t`Uses this server's own ${ph({ source: me?.hostCredentialSource ?? "" })} credentials to access ${ph({ provider: selected?.providerName ?? provider })}.`}
     </Text>
   );
 
   const compatKeySection =
     isOpenAiCompatible && acceptsKey ? (
       <View style={styles.keySection}>
-        {isOllamaCloudBaseUrl(baseUrl) ? (
-          <Text style={styles.sectionTitle}>{t("API key")}</Text>
+        {compatibleKeyRequired ? (
+          <Text style={styles.sectionTitle}>{t`API key`}</Text>
         ) : (
-          disclosureRow(t("API key"), showApiKey, () => setShowApiKey((visible) => !visible))
+          <DisclosureRow
+            label={t`API key`}
+            expanded={showApiKey}
+            onPress={() => setShowApiKey((visible) => !visible)}
+          />
         )}
-        {showApiKey || isOllamaCloudBaseUrl(baseUrl) ? (
+        {showApiKey || compatibleKeyRequired ? (
           <TextInput
-            accessibilityLabel={t("API key")}
+            accessibilityLabel={t`API key`}
             autoCapitalize="none"
             autoCorrect={false}
             autoComplete="off"
@@ -884,11 +564,11 @@ export default function ModelConnection() {
             importantForAutofill="no"
             onChangeText={updateApiKey}
             placeholder={
-              isOllamaCloudBaseUrl(baseUrl)
-                ? t("Ollama API key")
-                : credential?.hasKey
-                  ? t("Paste a replacement key")
-                  : t("Optional")
+              credential?.hasKey
+                ? t`Paste a replacement key`
+                : compatibleKeyRequired
+                  ? undefined
+                  : t`Optional`
             }
             placeholderTextColor={native.tertiaryLabel}
             secureTextEntry
@@ -897,75 +577,84 @@ export default function ModelConnection() {
             value={apiKey}
           />
         ) : null}
-
-        <NativeActionButton
-          disabled={
-            busy || (isOpenAiCompatible ? !openAiCompatibleReady : apiKey.trim().length < 8)
-          }
-          label={
-            pending === "connect"
-              ? t("Saving…")
-              : isOpenAiCompatible
-                ? t("Save")
-                : credential
-                  ? t("Replace API key")
-                  : t("Connect API key")
-          }
-          onPress={() => void connectKey()}
-          style={{ marginTop: 12 }}
-        />
       </View>
     ) : null;
 
-  // Managing a connection keeps its model choice in the list that opened it.
-  // Keys belong to the provider: models are picked in the list, limits only once connected.
-  const catalogModelCard =
-    !isOpenAiCompatible && selected && credential ? (
-      <>
-        {disclosureRow(t("Advanced"), showAdvanced, () => setShowAdvanced((visible) => !visible))}
-        {showAdvanced ? (
-          <>
-            {limitField(
-              t("Maximum output tokens"),
-              maxTokens,
-              (value) => {
-                setMaxTokens(value);
-                clearFeedback();
-              },
-              String(MAX_MODEL_MAX_TOKENS).length,
-            )}
-            {credential && limitsDirty ? (
-              <NativeActionButton
-                disabled={busy || !cloudflareRoutingReady}
-                label={
-                  pending === "connect" && feedbackAnchor === "limits" ? t("Saving…") : t("Save")
-                }
-                onPress={() => void connectKey(true)}
-                prominence="secondary"
-                style={{ marginTop: 12 }}
-              />
-            ) : null}
-            {feedbackAnchor === "limits" ? feedback : null}
-          </>
-        ) : null}
-      </>
-    ) : null;
+  const compatConfig = isOpenAiCompatible ? (
+    <CompatibleEndpointForm
+      busy={busy}
+      probing={probing}
+      baseUrl={baseUrl}
+      onChangeBaseUrl={updateBaseUrl}
+      hasPreset={Boolean(endpointPreset)}
+      apiProtocol={apiProtocol}
+      onChangeProtocol={updateApiProtocol}
+      probeError={probeError}
+      onRetryProbe={discoverModels}
+      keyField={compatKeySection}
+      showModelPicker={showModelPicker}
+      onToggleModelPicker={() => setShowModelPicker((visible) => !visible)}
+      showConnectionOptions={!endpointPreset || Boolean(credential)}
+      search={search}
+      compatibleRows={compatibleRows}
+      modelId={modelId}
+      onSelectModel={setModelId}
+      enabledModelIds={enabledModelIds}
+      setEnabledModelIds={setEnabledModelIds}
+      probeModels={probeModels}
+      showAdvanced={showAdvanced}
+      onToggleAdvanced={toggleAdvanced}
+      headerRows={visibleHeaderRows}
+      onChangeHeaderRows={changeHeaderRows}
+      savedHeaderPlaceholder={(row) =>
+        savedHeaderEndpointMatches && (credential?.headerNames?.includes(row.name) ?? false)
+      }
+    />
+  ) : null;
 
+  const signInHost = oauth?.mode === "auth-url" ? new URL(oauth.verificationUri).hostname : "";
+  const deviceCodeInstructions = t`In your browser, sign in and paste this code when asked. Then return to Rakazo.`;
   const catalogConnectionControls =
     !isOpenAiCompatible && selected ? (
       <>
+        {subscriptionSignIn &&
+        signInSetup &&
+        (oauth || credential?.authKind !== "oauth" || credential.reconnectRequired) ? (
+          <SettingsGroup>
+            <SettingsRow
+              accessibilityRole="link"
+              title={`1. ${signInSetup.label}`}
+              detail={signInSetup.note}
+              trailing={
+                <NativeSymbol
+                  ios="arrow.up.right"
+                  android="open-outline"
+                  size={16}
+                  color={native.secondaryLabel}
+                />
+              }
+              onPress={() => void openSignInSetup(signInSetup.url)}
+            />
+          </SettingsGroup>
+        ) : null}
         {subscriptionSignIn ? (
           oauth ? (
             <View style={styles.oauthCard}>
               {oauth.mode === "auth-url" ? (
                 <>
-                  <Text style={styles.secondary}>{t("Finish signing in in your browser:")}</Text>
-                  <Pressable onPress={() => void Linking.openURL(oauth.verificationUri)}>
-                    <Text style={styles.link}>{oauth.verificationUri}</Text>
-                  </Pressable>
-                  <Text style={styles.secondary}>{t("Then paste the code here.")}</Text>
+                  <Text style={styles.secondary}>
+                    {t`Sign in at ${ph({ host: signInHost })}, then paste the code it shows you here.`}
+                  </Text>
+                  <NativeActionButton
+                    fill
+                    label={t`Open ${ph({ host: signInHost })}`}
+                    onPress={() => void openSignInPage(oauth)}
+                    style={{ marginTop: 12 }}
+                  />
                   <TextInput
-                    accessibilityLabel={t("Authorization code")}
+                    accessibilityLabel={t`Code from ${ph({ host: signInHost })}`}
+                    placeholder={t`Paste code`}
+                    placeholderTextColor={native.tertiaryLabel}
                     value={pasteCode}
                     onChangeText={setPasteCode}
                     autoCapitalize="none"
@@ -975,98 +664,96 @@ export default function ModelConnection() {
                   <NativeActionButton
                     disabled={!pasteCode.trim()}
                     fill
-                    label={t("Submit")}
+                    label={t`Submit`}
                     onPress={() => void submitOAuthCode()}
                     prominence="secondary"
                     style={{ marginTop: 12 }}
                   />
-                  <Text style={styles.secondary}>
-                    {t("Waiting for sign-in — the link expires in about {minutes} minutes.", {
-                      minutes: Math.ceil(oauth.expiresInSeconds / 60),
-                    })}
-                  </Text>
                 </>
               ) : (
                 <>
                   <Text style={styles.secondary}>
-                    {t("A sign-in page opened — enter this code there:")}
+                    {signInSetup ? `2. ${deviceCodeInstructions}` : deviceCodeInstructions}
                   </Text>
-                  <Pressable onPress={() => void Linking.openURL(oauth.verificationUri)}>
-                    <Text style={styles.link}>{oauth.verificationUri}</Text>
-                  </Pressable>
                   <Text style={styles.code}>{oauth.userCode}</Text>
                   <NativeActionButton
                     fill
-                    label={codeCopied ? t("Copied") : t("Copy")}
-                    onPress={() => copyOAuthCode(oauth.userCode)}
-                    prominence="secondary"
+                    label={t`Copy code and open`}
+                    onPress={() => void openSignInPage(oauth)}
                     style={{ marginTop: 12 }}
                   />
                   <Text style={styles.secondary}>
-                    {t("Waiting for sign-in — the code expires in about {minutes} minutes.", {
-                      minutes: Math.ceil(oauth.expiresInSeconds / 60),
-                    })}
+                    {t`Waiting for you to sign in. The code expires in about ${ph({ minutes: Math.ceil(oauth.expiresInSeconds / 60) })} minutes.`}
                   </Text>
                 </>
               )}
               <NativeActionButton
                 fill
-                label={t("Cancel")}
-                onPress={() => cancelOAuth()}
+                label={oauth.mode === "device-code" ? t`Get a new code` : t`Start over`}
+                onPress={() => {
+                  cancelOAuth("replaced");
+                  void startSubscriptionSignIn();
+                }}
                 prominence="secondary"
                 style={{ marginTop: 12 }}
               />
             </View>
-          ) : (
+          ) : credential?.authKind !== "oauth" || credential.reconnectRequired ? (
             <NativeActionButton
               disabled={busy}
               fill
               label={
                 oauthPending
-                  ? t("Starting…")
-                  : credential
-                    ? t("Sign in again")
-                    : (selected.oauthLabel ?? t("Sign in"))
+                  ? t`Starting…`
+                  : credential?.authKind === "oauth"
+                    ? t`Sign in again`
+                    : signInSetup
+                      ? t`2. Get a sign-in code`
+                      : (selected.oauthLabel ?? t`Sign in`)
               }
               onPress={() => void startSubscriptionSignIn()}
-              prominence="secondary"
+              prominence={signInSetup ? "primary" : "secondary"}
               style={{ marginTop: 12 }}
             />
-          )
+          ) : null
         ) : null}
-        {acceptsKey || isCloudflare ? (
+        {acceptsKey || needsRouting ? (
           <View style={styles.keySection}>
-            {isCloudflare ? (
+            {needsRouting ? (
               <>
-                <Text style={styles.sectionTitle}>{t("Account ID")}</Text>
+                <Text style={styles.sectionTitle}>
+                  {needsProject ? t`Project ID` : t`Account ID`}
+                </Text>
                 <TextInput
-                  accessibilityLabel={t("Account ID")}
+                  accessibilityLabel={needsProject ? t`Project ID` : t`Account ID`}
                   autoCapitalize="none"
                   autoCorrect={false}
                   autoComplete="off"
                   editable={!busy}
                   onChangeText={(value) => {
-                    setAccountId(value);
+                    (needsProject ? setProjectId : setAccountId)(value);
                     clearFeedback();
                   }}
                   style={styles.keyInput}
-                  value={accountId}
+                  value={needsProject ? projectId : accountId}
                 />
-                {isCloudflareGateway ? (
+                {needsGateway || needsProject ? (
                   <>
-                    <Text style={styles.sectionTitle}>{t("Gateway ID")}</Text>
+                    <Text style={styles.sectionTitle}>
+                      {needsProject ? t`Region` : t`Gateway ID`}
+                    </Text>
                     <TextInput
-                      accessibilityLabel={t("Gateway ID")}
+                      accessibilityLabel={needsProject ? t`Region` : t`Gateway ID`}
                       autoCapitalize="none"
                       autoCorrect={false}
                       autoComplete="off"
                       editable={!busy}
                       onChangeText={(value) => {
-                        setGatewayId(value);
+                        (needsProject ? setRegion : setGatewayId)(value);
                         clearFeedback();
                       }}
                       style={styles.keyInput}
-                      value={gatewayId}
+                      value={needsProject ? region : gatewayId}
                     />
                   </>
                 ) : null}
@@ -1075,17 +762,17 @@ export default function ModelConnection() {
             {acceptsKey ? (
               <>
                 <Text style={styles.sectionTitle}>
-                  {!credential && subscriptionSignIn ? t("Or connect an API key") : t("API key")}
+                  {!credential && subscriptionSignIn ? t`Or connect an API key` : t`API key`}
                 </Text>
                 <TextInput
-                  accessibilityLabel={t("API key")}
+                  accessibilityLabel={t`API key`}
                   autoCapitalize="none"
                   autoCorrect={false}
                   autoComplete="off"
                   editable={!busy}
                   importantForAutofill="no"
                   onChangeText={updateApiKey}
-                  placeholder={credential?.hasKey ? t("Paste a replacement key") : t("sk-…")}
+                  placeholder={credential?.hasKey ? t`Paste a replacement key` : t`sk-…`}
                   placeholderTextColor={native.tertiaryLabel}
                   secureTextEntry
                   style={styles.keyInput}
@@ -1094,21 +781,47 @@ export default function ModelConnection() {
                 />
               </>
             ) : null}
+            {!credential && acceptsKey && modelsForProvider.length ? (
+              <MenuPicker
+                label={t`Model`}
+                choices={modelsForProvider.map((entry) => ({ key: entry.id, label: entry.label }))}
+                value={modelId}
+                onChange={(id) => {
+                  setModelId(id);
+                  setThinkingLevel(null);
+                }}
+                disabled={busy}
+                plain
+              />
+            ) : null}
+            {selected.dataRetentionControl ? (
+              <SettingsGroup>
+                <SettingsSwitch
+                  label={t`Zero data retention`}
+                  value={zeroDataRetention}
+                  disabled={busy}
+                  onChange={(value) => {
+                    setZeroDataRetention(value);
+                    clearFeedback();
+                  }}
+                />
+              </SettingsGroup>
+            ) : null}
 
             <NativeActionButton
               disabled={
                 busy ||
-                !cloudflareRoutingReady ||
+                !routingReady ||
                 (gatewayOnlySave ? !gatewayDirty : apiKey.trim().length < 8)
               }
               label={
                 pending === "connect" && feedbackAnchor === "connection"
-                  ? t("Saving…")
+                  ? t`Saving…`
                   : gatewayOnlySave
-                    ? t("Save")
+                    ? t`Save`
                     : credential
-                      ? t("Replace API key")
-                      : t("Connect API key")
+                      ? t`Replace API key`
+                      : t`Connect API key`
               }
               onPress={() => void connectKey()}
               prominence={credential ? "secondary" : "primary"}
@@ -1116,37 +829,41 @@ export default function ModelConnection() {
             />
           </View>
         ) : null}
+        {isCli ? (
+          <CliConnectionSection
+            provider={provider}
+            signInCommand={selected.cliSetup?.signInCommand}
+            modelId={modelId}
+            hasCredential={Boolean(credential)}
+            busy={busy}
+            saving={pending === "connect" && feedbackAnchor === "connection"}
+            onModelsLoaded={onCliModelsLoaded}
+            onSelectModel={(id) => {
+              setModelId(id);
+              setThinkingLevel(null);
+            }}
+            onConnect={() => void connectKey()}
+          />
+        ) : null}
         {selected.auth === "oauth" && !subscriptionSignIn ? (
           <Text style={styles.secondary}>
-            {t(
-              "This subscription sign-in is not available in Rakazo yet. Use a deployment credential or choose another provider.",
-            )}
+            {t`This subscription sign-in is not available in Rakazo yet. Use a deployment credential or choose another provider.`}
           </Text>
         ) : null}
       </>
     ) : null;
 
-  const connectedStatusRow = credential ? (
+  const disconnectButton = credential ? (
     <View style={styles.statusRow}>
-      <View style={styles.providerCopy}>
-        <Text style={styles.secondary}>{t("Connected")}</Text>
-      </View>
       <NativeActionButton
         disabled={busy}
         fill={false}
-        label={pending === "disconnect" ? t("Disconnecting…") : t("Disconnect")}
+        label={pending === "disconnect" ? t`Disconnecting…` : t`Disconnect`}
         onPress={() => {
-          Alert.alert(
-            t("Disconnect {name}?", { name: selectedProviderLabel }),
-            t("This removes the connection from every space."),
-            [
-              { text: t("Cancel"), style: "cancel" },
-              {
-                text: t("Disconnect"),
-                style: "destructive",
-                onPress: () => void disconnectCredential(),
-              },
-            ],
+          void confirmModelDisconnect(
+            selectedProviderLabel,
+            credential,
+            () => void disconnectCredential(),
           );
         }}
         prominence="destructive"
@@ -1154,6 +871,22 @@ export default function ModelConnection() {
       />
     </View>
   ) : null;
+  const modelList = credential ? (
+    <ConnectionModelList
+      models={connectionModels(credential, catalog)}
+      onOpen={(id) =>
+        router.push({
+          pathname: "/model-settings",
+          params: {
+            credentialId: credential.id,
+            modelId: id,
+            ...(target.scope === "space" ? { spaceId: target.spaceId } : {}),
+          },
+        })
+      }
+    />
+  ) : null;
+
   if (loading && catalog.length === 0) {
     return (
       <SafeAreaView edges={["bottom"]} style={[styles.screen, styles.centered]}>
@@ -1165,6 +898,7 @@ export default function ModelConnection() {
   return (
     <SafeAreaView edges={["bottom"]} style={styles.screen}>
       <ScrollView
+        style={sideInsets}
         contentContainerStyle={styles.content}
         contentInsetAdjustmentBehavior="automatic"
         keyboardDismissMode="on-drag"
@@ -1174,29 +908,32 @@ export default function ModelConnection() {
           isOpenAiCompatible ? (
             <>
               {compatConfig}
-              {compatKeySection}
-              {feedbackAnchor === "probe" ? null : feedback}
-              {connectedStatusRow}
+              {feedback}
+              {modelList}
+              {disconnectButton}
             </>
           ) : credential ? (
             <>
               {provider === me?.hostCredentialProvider ? serverCredentialsNote : null}
-              {connectedStatusRow}
               {catalogConnectionControls}
               {feedbackAnchor === "connection" ? feedback : null}
-              {catalogModelCard}
+              {modelList}
+              {disconnectButton}
             </>
           ) : provider === me?.hostCredentialProvider ? (
             <>
               {serverCredentialsNote}
-              {disclosureRow(t("Use your own key"), ownKeyProvider === provider, () =>
-                setOwnKeyProvider((current) => (current === provider ? null : provider)),
-              )}
+              <DisclosureRow
+                label={t`Use your own key`}
+                expanded={ownKeyProvider === provider}
+                onPress={() =>
+                  setOwnKeyProvider((current) => (current === provider ? null : provider))
+                }
+              />
               {ownKeyProvider === provider ? (
                 <>
                   {catalogConnectionControls}
                   {feedback}
-                  {catalogModelCard}
                 </>
               ) : null}
             </>
@@ -1204,144 +941,17 @@ export default function ModelConnection() {
             <>
               {catalogConnectionControls}
               {feedback}
-              {catalogModelCard}
             </>
           )
+        ) : credential ? (
+          <>
+            {feedback}
+            {disconnectButton}
+          </>
         ) : (
           feedback
         )}
       </ScrollView>
     </SafeAreaView>
   );
-}
-
-function createModelsStyles() {
-  const tokens = mobileTokens();
-  return StyleSheet.create({
-    screen: {
-      flex: 1,
-      backgroundColor: native.page,
-    },
-    centered: {
-      alignItems: "center",
-      justifyContent: "center",
-    },
-    content: {
-      width: "100%",
-      padding: 20,
-      gap: 12,
-      paddingBottom: 40,
-    },
-    secondary: {
-      color: native.secondaryLabel,
-      fontSize: 14,
-      lineHeight: 20,
-      marginTop: 4,
-    },
-    sectionTitle: {
-      color: native.secondaryLabel,
-      fontSize: 14,
-      marginTop: 8,
-      marginBottom: 2,
-    },
-    card: {
-      borderRadius: 14,
-      backgroundColor: native.fill,
-      overflow: "hidden",
-    },
-    providerCopy: {
-      flex: 1,
-    },
-    statusRow: {
-      flexDirection: "row",
-      alignItems: "center",
-      gap: 12,
-      marginTop: 8,
-      marginBottom: 16,
-    },
-    modelRow: {
-      minHeight: 54,
-      paddingHorizontal: 16,
-      paddingVertical: 10,
-      flexDirection: "row",
-      alignItems: "center",
-      gap: 12,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: native.fillPressed,
-    },
-    modelRowChoice: {
-      flex: 1,
-      alignSelf: "stretch",
-      flexDirection: "row",
-      alignItems: "center",
-      gap: 12,
-    },
-    modelLabel: {
-      flex: 1,
-      color: native.label,
-      fontSize: 15,
-    },
-    singleRow: {
-      borderBottomWidth: 0,
-    },
-    hint: {
-      color: native.secondaryLabel,
-      fontSize: 13,
-      lineHeight: 19,
-      marginTop: 4,
-    },
-    textAction: {
-      color: native.secondaryLabel,
-      fontSize: 15,
-      marginTop: 8,
-    },
-    oauthCard: {
-      borderRadius: 14,
-      backgroundColor: native.fill,
-      padding: 16,
-      marginTop: 8,
-    },
-    link: {
-      color: native.label,
-      fontSize: 14,
-      textDecorationLine: "underline",
-      marginTop: 6,
-    },
-    code: {
-      color: native.label,
-      fontFamily: "monospace",
-      fontSize: 24,
-      letterSpacing: 3,
-      marginTop: 10,
-      marginBottom: 2,
-    },
-    nestedInput: {
-      // The OAuth card is already a fill; the page color keeps the field visible on it.
-      backgroundColor: native.page,
-    },
-    keySection: {
-      marginTop: 4,
-    },
-    keyInput: {
-      minHeight: 48,
-      borderRadius: 12,
-      backgroundColor: native.fill,
-      color: native.label,
-      paddingHorizontal: 14,
-      paddingVertical: 10,
-      marginTop: 4,
-      fontSize: 16,
-    },
-    error: {
-      color: tokens.destructive,
-      fontSize: 14,
-      marginTop: 4,
-    },
-    disabled: {
-      opacity: 0.45,
-    },
-    pressed: {
-      opacity: 0.7,
-    },
-  });
 }

@@ -1,30 +1,48 @@
 import { Trans, useLingui } from "@lingui/react/macro";
-import { filterModelCatalog } from "@rakazo/core";
+import { useListSearch } from "@rakazo/chat-ui/hooks";
+import { canonicalPiProviderId } from "@rakazo/contracts";
+import { modelCatalogSearchText, newestModelsFirst } from "@rakazo/core";
 import {
   Command,
   CommandEmpty,
   CommandGroup,
-  CommandInput,
   CommandItem,
   CommandList,
   CommandSeparator,
   CommandShortcut,
+  ListSearchInput,
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@rakazo/ui-web";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ModelCatalogEntry } from "../../lib/model-auth";
+import type { ModelCatalogEntry } from "../../lib/models/model-auth";
 
-/** `baseUrl` presets an OpenAI-compatible server, such as Ollama Cloud. */
-export type ConnectableProvider = { id: string; name: string; baseUrl?: string };
+/** `baseUrl` presets an OpenAI-compatible server, such as a hosted preset. */
+export type ConnectableProvider = { id: string; name: string; baseUrl?: string; auth?: string };
 
 /** A model on one connection; `providerName` is that connection's name. */
-export type RoleModelOption = ModelCatalogEntry & { credentialId?: string };
+export type RoleModelOption = ModelCatalogEntry & {
+  credentialId?: string;
+  creditOfferingId?: string;
+};
+
+/** The row that opens a role's picker: the model's name, and what runs it beside. */
+export function rolePickerTrigger(label: string, sub?: string) {
+  return (
+    <button
+      type="button"
+      className="flex min-w-0 flex-1 items-baseline gap-2 rounded-md py-1 text-start outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+    >
+      <span className="truncate text-body-lg text-foreground">{label}</span>
+      {sub ? <span className="truncate text-body-sm text-muted-foreground">{sub}</span> : null}
+    </button>
+  );
+}
 
 const optionValue = (option: RoleModelOption) =>
-  `${option.provider}:${option.id}:${option.credentialId ?? ""}`;
+  `${option.provider}:${option.id}:${option.creditOfferingId ? `credits:${option.creditOfferingId}` : (option.credentialId ?? "")}`;
 
 /**
  * One picker for every model a role can use: connected models pick directly, and
@@ -36,6 +54,7 @@ export function RoleModelPicker({
   options,
   providers,
   defaultOption,
+  current,
   disabled,
   onPick,
   onConnect,
@@ -46,8 +65,10 @@ export function RoleModelPicker({
   label: string;
   options: RoleModelOption[];
   providers: ConnectableProvider[];
-  /** The deployment's model, offered to clear the slot back to it. */
-  defaultOption?: string;
+  /** The deployment's model, offered to clear the slot back to it; `included` when it pays. */
+  defaultOption?: { label: string; included?: boolean };
+  /** The model in use; its row is checked and active when the picker opens, and picking it only closes. */
+  current?: { provider: string; modelId: string; credentialId?: string; creditOfferingId?: string };
   disabled?: boolean;
   onPick: (option: RoleModelOption | null) => void;
   onConnect: (provider: ConnectableProvider) => void;
@@ -62,30 +83,61 @@ export function RoleModelPicker({
   const { t } = useLingui();
   const searchRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
+  const rows = [
+    ...options.map((option) => ({ option, provider: undefined })),
+    ...providers.map((provider) => ({ option: undefined, provider })),
+  ];
+  // Set when the search changes, until cmdk's own answer to it (or the next key) is handled.
+  const searched = useRef(false);
+  const {
+    query,
+    setQuery: setSearch,
+    showSearch,
+    visible,
+  } = useListSearch(rows, {
+    text: (row) => (row.option ? modelCatalogSearchText(row.option) : row.provider!.name),
+  });
+  const setQuery = (next: string) => {
+    searched.current = true;
+    setSearch(next);
+  };
   const groups = useMemo(() => {
     const grouped = new Map<string, RoleModelOption[]>();
-    for (const option of filterModelCatalog(options, query) as RoleModelOption[]) {
+    for (const row of visible) {
+      if (!row.option) continue;
+      const option = row.option;
       const name = option.providerName ?? option.provider;
       grouped.set(name, [...(grouped.get(name) ?? []), option]);
     }
-    return [...grouped];
-  }, [options, query]);
-  const needle = query.trim().toLowerCase();
-  const matchingProviders = providers.filter((provider) =>
-    provider.name.toLowerCase().includes(needle),
-  );
+    return [...grouped].map(([name, entries]) => [name, newestModelsFirst(entries)] as const);
+  }, [visible]);
+  const needle = query.trim();
+  const matchingProviders = visible.flatMap((row) => (row.provider ? [row.provider] : []));
   const values = [
     ...(defaultOption && !needle ? ["default"] : []),
     ...groups.flatMap(([, entries]) => entries.map(optionValue)),
     ...matchingProviders.map((provider) => `connect:${provider.id}:${provider.baseUrl ?? ""}`),
   ];
-  // The first row is active whenever the list changes, so Enter always picks something.
+  // The model in use is the row with the same connection or credit offering; no connection
+  // matches only a row with none, so an included model never marks someone's own connection.
+  // Provider ids compare canonically, so a choice saved under a provider's older id still matches.
+  const currentOption =
+    current &&
+    options.find(
+      (option) =>
+        canonicalPiProviderId(option.provider) === canonicalPiProviderId(current.provider) &&
+        option.id === current.modelId &&
+        option.credentialId === current.credentialId &&
+        option.creditOfferingId === current.creditOfferingId,
+    );
+  const currentValue = currentOption ? optionValue(currentOption) : undefined;
+  // The model in use is active when opened, else the first row, so Enter always picks something;
+  // searching moves it to the first match.
   const [activeValue, setActiveValue] = useState("");
-  const firstValue = values[0] ?? "";
+  const startValue = (!needle && currentValue) || values[0] || "";
   useEffect(() => {
-    setActiveValue(firstValue);
-  }, [firstValue]);
+    if (open) setActiveValue(startValue);
+  }, [startValue, open]);
   const fromReopen = useRef(false);
   const close = () => {
     setOpen(false);
@@ -118,10 +170,11 @@ export function RoleModelPicker({
       <PopoverContent
         align="start"
         sideOffset={6}
-        initialFocus={searchRef}
+        initialFocus={showSearch ? searchRef : undefined}
         className="w-[min(360px,var(--available-width))] gap-0 overflow-hidden p-0 motion-reduce:animate-none"
       >
         <Command
+          tabIndex={showSearch ? undefined : 0}
           ref={(command) => {
             if (!command || !searchRef.current) return;
             // cmdk can keep a stale selected item when the controlled value changes before
@@ -136,15 +189,27 @@ export function RoleModelPicker({
           shouldFilter={false}
           loop
           value={activeValue}
-          onValueChange={setActiveValue}
+          onKeyDown={() => {
+            searched.current = false;
+          }}
+          onValueChange={(value) => {
+            // cmdk moves the active row to its first row after a search changes, which would
+            // lose the model in use when the box is cleared; the first answer is ours to replace.
+            const settled = searched.current;
+            searched.current = false;
+            setActiveValue(settled ? startValue : value);
+          }}
         >
-          <CommandInput
-            ref={searchRef}
-            value={query}
-            onValueChange={setQuery}
-            aria-label={t`Search models`}
-            placeholder={t`Search`}
-          />
+          {showSearch ? (
+            <ListSearchInput
+              command
+              inputRef={searchRef}
+              query={query}
+              setQuery={setQuery}
+              label={t`Search models`}
+              placeholder={t`Search`}
+            />
+          ) : null}
           <CommandList label={t`Model options`} className="rk-scroll max-h-80">
             <CommandEmpty>
               <Trans>No matching models</Trans>
@@ -158,9 +223,9 @@ export function RoleModelPicker({
                     close();
                   }}
                 >
-                  <span className="min-w-0 truncate">{defaultOption}</span>
-                  <CommandShortcut className="text-[13px] tracking-normal">
-                    <Trans>Default</Trans>
+                  <span className="min-w-0 truncate">{defaultOption.label}</span>
+                  <CommandShortcut className="text-body-sm tracking-normal">
+                    {defaultOption.included ? <Trans>Included</Trans> : <Trans>Default</Trans>}
                   </CommandShortcut>
                 </CommandItem>
               </CommandGroup>
@@ -171,8 +236,10 @@ export function RoleModelPicker({
                   <CommandItem
                     key={optionValue(option)}
                     value={optionValue(option)}
+                    data-checked={optionValue(option) === currentValue}
                     onSelect={() => {
-                      onPick(option);
+                      // The model in use is already saved; picking it again changes nothing.
+                      if (optionValue(option) !== currentValue) onPick(option);
                       close();
                     }}
                   >
@@ -194,7 +261,7 @@ export function RoleModelPicker({
                     }}
                   >
                     <span className="min-w-0 truncate">{provider.name}</span>
-                    <CommandShortcut className="text-[13px] tracking-normal">
+                    <CommandShortcut className="text-body-sm tracking-normal">
                       <Trans>Connect</Trans>
                     </CommandShortcut>
                   </CommandItem>

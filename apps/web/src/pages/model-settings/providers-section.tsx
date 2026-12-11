@@ -1,25 +1,25 @@
 import { Trans, useLingui } from "@lingui/react/macro";
+import { useListSearch } from "@rakazo/chat-ui/hooks";
 import { MAX_MODEL_CONNECTION_LABEL } from "@rakazo/contracts";
 import {
   Button,
   Command,
   CommandEmpty,
   CommandGroup,
-  CommandInput,
   CommandItem,
   CommandList,
   Input,
+  ListSearchInput,
   Popover,
   PopoverContent,
   PopoverTrigger,
-  SectionHeading,
 } from "@rakazo/ui-web";
-import { ChevronRight, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import type { ReactNode } from "react";
-import { useId, useRef, useState } from "react";
-import type { ModelCredential } from "../../lib/model-auth";
-import { useSpaceRpc } from "../../lib/space-rpc";
-import { errorText } from "../../lib/user-error";
+import { useRef, useState } from "react";
+import { SettingsGroup, SettingsListRow } from "../../components/settings/SettingsRows";
+import type { ModelCredential } from "../../lib/models/model-auth";
+import { useSave, useSpaceQueries } from "../../lib/query/query";
 import type { ConnectableProvider } from "./role-model-picker";
 
 /** Every connection the member has, with the way to add another, even for a connected provider. */
@@ -31,7 +31,6 @@ export function ProvidersSection({
   onAdd,
   onOpen,
   panel,
-  panelAt,
 }: {
   credentials: ModelCredential[];
   /** Every provider that can be connected, connected ones included. */
@@ -40,103 +39,107 @@ export function ProvidersSection({
   name: (credential: ModelCredential) => string;
   disabled?: boolean;
   onAdd: (provider: ConnectableProvider) => void;
+  /** Opens a connection's page. */
   onOpen: (credential: ModelCredential) => void;
-  /** The connection form, shown under the connection it belongs to or after the list. */
+  /** The form for a new connection, shown after the list. */
   panel?: ReactNode;
-  /** The connection id the form belongs to, or "add" for a new one. */
-  panelAt?: string | null;
 }) {
   return (
-    <section className="mb-8" data-testid="model-providers">
-      <SectionHeading className="mb-2.5">
-        <Trans>Providers</Trans>
-      </SectionHeading>
-      <ul className="divide-y divide-border rounded-xl border border-border">
+    <div className="mb-8" data-testid="model-providers">
+      <SettingsGroup as="ul" title={<Trans>Providers</Trans>}>
         {[...credentials]
           // Saving a key reorders the account's connections; this list stays put.
           .sort((left, right) => nameOf(left).localeCompare(nameOf(right)))
           .map((credential) => (
             <li key={credential.id} data-testid={`model-provider-${credential.id}`}>
-              <button
-                type="button"
+              <SettingsListRow
                 disabled={disabled}
                 onClick={() => onOpen(credential)}
-                className="flex min-h-[52px] w-full items-center gap-2.5 py-2 ps-3 pe-3 text-start outline-none first:rounded-t-xl hover:bg-accent/50 focus-visible:ring-3 focus-visible:ring-ring/50"
+                label={nameOf(credential)}
+                labelTestId="provider-row-name"
               >
-                <span className="min-w-0 flex-1 truncate text-[15px] text-foreground">
-                  {nameOf(credential)}
-                </span>
                 {credential.reconnectRequired ? (
-                  <span className="shrink-0 text-[13px] text-warning">
+                  <span className="shrink-0 text-body-sm text-warning">
                     <Trans>Sign in again</Trans>
                   </span>
                 ) : null}
-                <ChevronRight
-                  className={`size-4 shrink-0 text-muted-foreground transition-transform ${panelAt === credential.id ? "rotate-90" : ""}`}
-                  aria-hidden
-                />
-              </button>
-              {panelAt === credential.id ? <div className="px-3 pb-3">{panel}</div> : null}
+              </SettingsListRow>
             </li>
           ))}
         <li>
           <AddProvider providers={providers} disabled={disabled} onPick={onAdd} />
         </li>
-      </ul>
-      {panelAt === "add" ? panel : null}
-    </section>
+      </SettingsGroup>
+      {panel}
+    </div>
   );
 }
 
-/** A connection's editable name, saved on its own. */
+/** Renames a connection: a button that opens its name field, saved on its own. */
 export function ConnectionNameField({
   credential,
-  onRenamed,
+  disabled,
 }: {
   credential: ModelCredential;
-  onRenamed: () => void;
+  /** Another save on the connection is in flight. */
+  disabled?: boolean;
 }) {
-  const rpc = useSpaceRpc();
   const { t } = useLingui();
-  const nameId = useId();
-  const [name, setName] = useState(credential.label);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const queries = useSpaceQueries();
+  const [name, setName] = useState<string | null>(null);
+  const rename = useSave({
+    failed: t`Could not rename connection`,
+    save: (label: string, rpc) => rpc.models.rename({ credentialId: credential.id, label }),
+    stale: [queries.models.credentials.key()],
+    onSaved: () => setName(null),
+  });
+  const saving = rename.pending;
+  if (name === null)
+    return (
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={disabled}
+        onClick={() => setName(credential.label)}
+      >
+        <Trans>Rename</Trans>
+      </Button>
+    );
   const trimmed = name.trim();
   return (
     <form
-      className="mb-6"
+      className="w-80 max-w-full"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!trimmed || saving || trimmed === credential.label) return;
-        setSaving(true);
-        setError(null);
-        rpc.models
-          .rename({ credentialId: credential.id, label: trimmed })
-          .then(onRenamed, (err: unknown) =>
-            setError(errorText(err, t`Could not rename connection`)),
-          )
-          .finally(() => setSaving(false));
+        if (!trimmed || trimmed === credential.label) return setName(null);
+        rename.run(trimmed);
       }}
     >
-      <label htmlFor={nameId} className="block text-[13.5px] text-muted-foreground">
-        <Trans>Name</Trans>
-      </label>
-      <div className="mt-2 flex gap-2">
+      <div className="flex gap-2">
         <Input
-          id={nameId}
+          aria-label={t`Name`}
+          autoFocus
           maxLength={MAX_MODEL_CONNECTION_LABEL}
           value={name}
           onChange={(event) => setName(event.target.value)}
-          className="h-10 text-foreground"
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.stopPropagation();
+            setName(null);
+          }}
+          size="sm"
+          className="text-foreground"
         />
-        {trimmed && trimmed !== credential.label ? (
-          <Button type="submit" variant="secondary" className="h-10" disabled={saving}>
-            {saving ? <Trans>Saving…</Trans> : <Trans>Save</Trans>}
-          </Button>
-        ) : null}
+        <Button
+          type="submit"
+          variant="secondary"
+          size="sm"
+          disabled={saving || disabled || !trimmed}
+        >
+          {saving ? <Trans>Saving…</Trans> : <Trans>Save</Trans>}
+        </Button>
       </div>
-      {error ? <p className="mt-2 text-[13.5px] text-destructive">{error}</p> : null}
     </form>
   );
 }
@@ -153,9 +156,12 @@ function AddProvider({
   const { t } = useLingui();
   const searchRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const needle = query.trim().toLowerCase();
-  const matching = providers.filter((provider) => provider.name.toLowerCase().includes(needle));
+  const {
+    query,
+    setQuery,
+    showSearch,
+    visible: matching,
+  } = useListSearch(providers, { text: (provider) => provider.name });
   return (
     <Popover
       open={open}
@@ -169,7 +175,7 @@ function AddProvider({
         render={
           <button
             type="button"
-            className="flex w-full items-center gap-2 rounded-b-xl px-3 py-3 text-start text-[14px] text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+            className="flex w-full items-center gap-2 rounded-b-xl px-3 py-3 text-start text-body text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
           >
             <Plus className="size-4" aria-hidden />
             <Trans>Add provider</Trans>
@@ -179,17 +185,25 @@ function AddProvider({
       <PopoverContent
         align="start"
         sideOffset={6}
-        initialFocus={searchRef}
+        initialFocus={showSearch ? searchRef : undefined}
         className="w-[min(360px,var(--available-width))] gap-0 overflow-hidden p-0 motion-reduce:animate-none"
       >
-        <Command label={t`Add provider`} shouldFilter={false} loop>
-          <CommandInput
-            ref={searchRef}
-            value={query}
-            onValueChange={setQuery}
-            aria-label={t`Add provider`}
-            placeholder={t`Search`}
-          />
+        <Command
+          tabIndex={showSearch ? undefined : 0}
+          label={t`Add provider`}
+          shouldFilter={false}
+          loop
+        >
+          {showSearch ? (
+            <ListSearchInput
+              command
+              inputRef={searchRef}
+              query={query}
+              setQuery={setQuery}
+              label={t`Add provider`}
+              placeholder={t`Search`}
+            />
+          ) : null}
           <CommandList className="rk-scroll max-h-80">
             <CommandEmpty>
               <Trans>No results</Trans>
