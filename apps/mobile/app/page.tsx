@@ -1,6 +1,7 @@
 import { useLingui } from "@lingui/react/macro";
 import { useNativeLinkConfirm } from "@rakazo/chat-ui/native";
 import type { PageDetail } from "@rakazo/contracts";
+import { pageOffersRoutine } from "@rakazo/contracts";
 import {
   pageAskAnswer,
   pageAskRequest,
@@ -8,6 +9,7 @@ import {
   pageCopyResult,
   pageLinkRequest,
   pageReplyText,
+  pageRoutineActionRequest,
   pageSourceAnswer,
   pageSourceRequest,
   pageStateRequest,
@@ -26,8 +28,10 @@ import { useMobileTokens, useResolvedAppearance } from "../lib/native/native";
 import { HEADER_CONTROL_SIZE } from "../lib/native/native-controls";
 import { askPageBot } from "../lib/pages/page-ask";
 import { PageLoadFailure } from "../lib/pages/page-load-failure";
+import { usePageRoutineAction } from "../lib/pages/page-routine-action";
 import { createPageSourceReader } from "../lib/pages/page-source";
 import { usePageStateSaver } from "../lib/pages/page-state";
+import { openWidgetSpace, PageWidgetButton } from "../lib/pages/page-widget";
 import {
   getLatestPage,
   offerPageReply,
@@ -45,7 +49,7 @@ type Loaded =
 
 /** A page full screen: the page itself under a close button and a share button. */
 export default function PageScreen() {
-  const { pageId } = useLocalSearchParams<{ pageId: string }>();
+  const { pageId, widgetOpen } = useLocalSearchParams<{ pageId: string; widgetOpen?: string }>();
   const router = useRouter();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
@@ -67,6 +71,7 @@ export default function PageScreen() {
   // loads again (a theme change too) is a new WebView, so it gets a reader of its own, whose
   // pushes reach it and not the one that unmounted.
   const asking = useRef<AbortController | null>(null);
+  const { prepare: offerRoutine } = usePageRoutineAction();
   const sources = useRef<ReturnType<typeof createPageSourceReader> | null>(null);
   const focusedOnce = useRef(false);
   useFocusEffect(
@@ -85,7 +90,12 @@ export default function PageScreen() {
     // A tap on the page before it reloads is not one on the new page.
     tappedAt.current = null;
     setLoaded({ status: "loading" });
-    void getLatestPage(pageId, { refresh: true })
+    const load = async () => {
+      if (widgetOpen) await openWidgetSpace(pageId, controller.signal);
+      controller.signal.throwIfAborted();
+      return getLatestPage(pageId, { refresh: true });
+    };
+    void load()
       .then(async (page) => {
         const document = await pageDocument(
           currentApiBase(),
@@ -95,6 +105,7 @@ export default function PageScreen() {
           {
             reply: pageChat(page) !== null,
             ask: pageAsks(page),
+            runRoutine: pageOffersRoutine(page),
             live: true,
             state: page.readerState,
           },
@@ -109,7 +120,7 @@ export default function PageScreen() {
       active = false;
       controller.abort();
     };
-  }, [pageId, theme, t, attempt]);
+  }, [pageId, widgetOpen, theme, t, attempt]);
 
   const openLink = useNativeLinkConfirm();
   // The app sees every touch on the WebView too (React Native's root handler, on iOS and Android),
@@ -158,6 +169,13 @@ export default function PageScreen() {
         return;
       }
       if (!allowed) return;
+      const routineId = pageRoutineActionRequest(message);
+      if (routineId && page?.id === pageId && pageOffersRoutine(page)) {
+        tappedAt.current = null;
+        const signal = asking.current?.signal;
+        if (signal) void offerRoutine({ pageId, version: page.version, routineId }, signal);
+        return;
+      }
       const reply = message?.type === "rakazo-page:reply" ? pageReplyText(message.text) : null;
       const chat = reply && page ? pageChat(page) : null;
       const url = pageLinkRequest(message);
@@ -184,7 +202,7 @@ export default function PageScreen() {
           .then((ok) => answer(pageCopyResult(copy.id, ok !== false)));
       }
     },
-    [openLink, loaded, navigation, pageId, router, saving, stateSaver],
+    [openLink, loaded, navigation, offerRoutine, pageId, router, saving, stateSaver],
   );
 
   return (
@@ -253,6 +271,7 @@ export default function PageScreen() {
         />
         {loaded.status === "ready" ? (
           <View style={styles.actions}>
+            <PageWidgetButton page={loaded.page} />
             <NativeActionButton
               accessibilityLabel={t`Review page`}
               icon={{ ios: "bubble", android: "chatbubble-outline", size: 20 }}
