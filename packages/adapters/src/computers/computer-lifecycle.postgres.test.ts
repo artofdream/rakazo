@@ -24,6 +24,8 @@ import {
   replaceComputer,
   waitForRunComputerLease,
 } from "./computer-lifecycle.js";
+import { needsOriginalDisk } from "./computer-recovery.js";
+import { retireComputer } from "./computer-replacement.js";
 import {
   hasComputerRepairConflict,
   performComputerUpdate,
@@ -207,6 +209,10 @@ describePostgres("Team Computer takeover recovery (PostgreSQL)", () => {
         await expect(save()).rejects.toBeInstanceOf(WorkspaceTooLargeError);
         const gone = sandboxNotFoundError("missing disk");
         if (cleanup === "idle") {
+          // Older releases recorded the refusal without identifying the disk.
+          await prisma.$executeRaw`
+            UPDATE "computers" SET "homeSaveLimit" = "homeSaveLimit" - 'disk' WHERE id = ${row.id}
+          `;
           vi.spyOn(sandbox, "exportWorkspace").mockImplementation(() => {
             throw gone;
           });
@@ -254,12 +260,39 @@ describePostgres("Team Computer takeover recovery (PostgreSQL)", () => {
         await expect(
           provisionComputer(lifecycle, row.id, { ...context, botId: undefined }),
         ).rejects.toBeInstanceOf(ComputerRecoveryRequiredError);
+        if (cleanup === "idle") {
+          await retireComputer(lifecycle, row.id, "recover", context);
+          await provisionComputer(lifecycle, row.id, { ...context, botId: undefined });
+          const next = await prisma.computer.findUniqueOrThrow({ where: { id: row.id } });
+          expect(next.state).toBe("running");
+          expect(needsOriginalDisk(next)).toBe(false);
+        }
       } finally {
         await prisma.computer.delete({ where: { id: row.id } });
         await rm(root, { recursive: true, force: true });
       }
     },
   );
+
+  it("backs off only proven workspace refusals when staging has less room than the save limit", async () => {
+    // Use a synthetic limit above local capacity without allocating any files.
+    const maxBytes = 2 ** 49;
+    const { root, sandbox, row, save } = await runSaveFixture({ maxBytes, maxFiles: 10 });
+    const exports = vi.spyOn(sandbox, "exportWorkspace");
+    try {
+      for (const bytes of [maxBytes, maxBytes + 1]) {
+        exports.mockImplementationOnce(() => {
+          throw new WorkspaceTooLargeError("bytes", { bytes, files: 1 });
+        });
+        await expect(save()).rejects.toBeInstanceOf(WorkspaceTooLargeError);
+      }
+      await expect(save()).resolves.toBeUndefined();
+      expect(exports).toHaveBeenCalledTimes(2);
+    } finally {
+      await prisma.computer.delete({ where: { id: row.id } });
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("backs off oversized run saves across workers but still checkpoints before stop", async () => {
     const limits = { maxBytes: 2, maxFiles: 10 };
