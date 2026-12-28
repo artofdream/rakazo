@@ -22,6 +22,8 @@ Duet.
 
 Learn more at [rakazo.com](https://rakazo.com).
 
+Looking for the experimental clients? See [Blood Bot](./apps/blood-bot/) (pre-alpha) or [Rakazo Exact](./apps/exact/) (alpha).
+
 ## Features
 
 - Routines
@@ -328,7 +330,7 @@ Português (Brasil), 简体中文, 繁體中文, Español, Русский, Fran�
 **Account → Language**. A device language or
 `EXPO_PUBLIC_DEFAULT_UI_LOCALE` still selects the starting catalog before a saved choice.
 Native Electron setup and menus also support the web UI's languages, following the saved app
-choice or, on first launch, the system language. The marketing homepage (`apps/www`) offers
+choice or, on first launch, the system language. The rakazo.com home page offers
 15 languages through footer links, including `/zh/` and `/zh-tw/`; other marketing pages remain
 primarily English.
 

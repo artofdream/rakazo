@@ -17,9 +17,11 @@ import {
   canRetryRun,
   copyableMessageText,
   dismissableAskMessageIds,
+  eventLine,
   foldPeerReplies,
   formatFileSize,
   isPageOriginReply,
+  isRunningHelperCard,
   isRunWorking,
   jumpTargetId,
   messageAuthorName,
@@ -47,9 +49,7 @@ import {
   computerRow,
   connectRow,
   draftRow,
-  eventLine,
   helperRow,
-  helperStoppable,
   peerRow,
   serverRow,
   setupRow,
@@ -87,6 +87,7 @@ export function blankRow(id: string, kind: string, at: number): Row {
     table: [],
     products: { id: "", photoSet: "", items: [] },
     messageId: "",
+    sideAnchor: "",
     reactable: false,
     pinnable: false,
     spoken: "",
@@ -302,7 +303,7 @@ function messageRows(message: LiveThreadMessage, at: number, reading: Reading): 
           rows.push({ ...blankRow(id, "steps", at), ...stepsRow(block, live) });
         break;
       case "subagent":
-        card(index, helperRow(block, helperStoppable(message, reading.chatKind)));
+        card(index, helperRow(block, isRunningHelperCard(message)));
         break;
       case "cloud_agent":
         card(index, cloudRow(block));
@@ -383,6 +384,9 @@ export function missingPictures(thread: OpenThread): string[] {
 
 function emptyThread(): Thread {
   return {
+    threadId: "",
+    latestMessageId: "",
+    side: false,
     loaded: false,
     refreshRevision: 0,
     rows: [],
@@ -574,6 +578,8 @@ export function threadView(
         actionable.voiceBotId = message.botId ?? snapshot.botId ?? "";
       }
     }
+    // A multi-block message gets one receipt, below its final row.
+    if (last && thread.kind === "bot") last.sideAnchor = message.id;
     const counts = reactions.get(message.id);
     if (last && counts)
       last.reactions = [...counts].map(([emoji, count]) =>
@@ -619,7 +625,13 @@ export function threadView(
     }
   }
   const failed = !working && snapshot.run?.status === "failed" ? snapshot.run : null;
+  const latest = snapshot.messages.findLast(
+    (message) => !message.id.startsWith("progress:") && !message.id.startsWith("subagent:"),
+  );
   return {
+    threadId: snapshot.threadId,
+    latestMessageId: latest?.id ?? "",
+    side: thread.kind.startsWith("side:"),
     loaded: true,
     refreshRevision: thread.seq,
     rows,
@@ -629,10 +641,7 @@ export function threadView(
     hasOlder: snapshot.olderCursor != null,
     viewingHistory: thread.newerCursor !== null,
     lastId: rows.at(-1)?.id ?? "",
-    latestMessageSeq:
-      snapshot.messages.findLast(
-        (message) => !message.id.startsWith("progress:") && !message.id.startsWith("subagent:"),
-      )?.seq ?? -1,
+    latestMessageSeq: latest?.seq ?? -1,
   };
 }
 
