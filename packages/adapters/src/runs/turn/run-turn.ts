@@ -7,14 +7,12 @@ import {
 } from "@rakazo/core";
 import { RunHistoryWriteError, recordUsage, runLeaseTopic } from "@rakazo/db";
 import { bestEffort, getLogger } from "@rakazo/logging";
-import { computerIdleSleepEnabled, providerKeepsHome } from "../../computers/computer-idle.js";
-import { sandboxKindCapabilities } from "../../computers/sandbox/sandbox-kind-capabilities.js";
 import { isStrategicInitiativeRun } from "../../routines/strategic-initiative.js";
 import { withRuntimeCleanup } from "../../runtime/runtime-stream.js";
 import { snapshotReply } from "../assembly/reply-snapshot.js";
-import { workspaceSaveTarget } from "../assembly/run-computer.js";
+import { handbackSaveTarget, workspaceSaveTarget } from "../assembly/run-computer.js";
 import type { RunContext } from "../assembly/run-context.js";
-import { saveTurnForHandback } from "../assembly/run-context.js";
+import { saveTurnCheckpoint, saveTurnForHandback } from "../assembly/run-context.js";
 import { publishMessage } from "../assembly/run-messages.js";
 import { isExactNoResponse } from "../assembly/silent-reply.js";
 import { requeueComputerRun, requeueInterruptedRun } from "../lifecycle/run-lifecycle.js";
@@ -190,6 +188,9 @@ export async function consumeRunEvents(
         settleHeldTurn(ctx, heldTurn, true);
         if (await onToolCalled(ctx, event)) return true;
         resetHeldTurn(reply, heldTurn);
+      } else if (event.type === "checkpoint" && event.resume) {
+        await bestEffort("run.step_checkpoint", saveCompletedStep(ctx, event.blob));
+        event.resume();
       } else if (event.type === "yielded") {
         const ended = await handBackBetweenSteps(ctx, event.checkpoint, event.retryAt);
         event.answer(ended);
@@ -386,7 +387,7 @@ async function streamText(ctx: RunContext, event: RuntimeEvent<"text">, held: He
   }
   reply.assembled += event.text;
   reply.currentTextSegment += event.text;
-  ctx.state.toolCallStreak = { key: undefined, count: 0 };
+  if (event.text.trim()) ctx.state.toolCallStreak = { key: undefined, count: 0 };
   tryFlushPendingTools(reply);
   if (held.active) {
     held.separator += separator;
@@ -482,18 +483,18 @@ async function onSteered(ctx: RunContext, event: RuntimeEvent<"steered">) {
   reply.narrationStatus = undefined;
 }
 
-export async function handbackSaveTarget(ctx: RunContext) {
-  const ref = ctx.computer.lazy.ready;
-  const checkpoint = ctx.computer.checkpoint;
-  if (!checkpoint.hasLocalChanges()) return checkpoint.pendingTarget();
-  if (
-    ref &&
-    computerIdleSleepEnabled() &&
-    sandboxKindCapabilities(ref.kind).serverHomeMount === "never" &&
-    (await bestEffort("run.check_home_persistence", providerKeepsHome(ctx.deps.sandbox, ref)))
-  )
-    return workspaceSaveTarget(ctx.computer.stored.id, ref);
-  return undefined;
+async function saveCompletedStep(ctx: RunContext, checkpoint: string) {
+  const { lazy, stored, checkpoint: workspace } = ctx.computer;
+  // A failed computer start has its own checkpoint, before the call that must retry.
+  if (lazy.failed) return;
+  // A step doesn't flush the workspace. A replacement must save the same guest even
+  // when idle sleep is off and the rest of the turn never touches the computer.
+  let target: string | undefined;
+  if (workspace.hasLocalChanges()) {
+    if (!lazy.ready) return;
+    target = workspaceSaveTarget(stored.id, lazy.ready);
+  }
+  await saveTurnCheckpoint(ctx, checkpoint, snapshotReply(ctx.state.reply), target);
 }
 
 /**
@@ -526,6 +527,7 @@ async function handBackBetweenSteps(
         fence,
         retryAt ? new Date(retryAt) : undefined,
         retryAt ? { threadId: ctx.thread.id, bot: ctx.bot } : undefined,
+        ctx.computer.heldForTakeover,
       );
       if (target && ctx.state.lease.handedBack)
         getLogger().info("computer.checkpoint_handed_off", {

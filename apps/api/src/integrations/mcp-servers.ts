@@ -11,6 +11,7 @@ import {
   assertSafeRemoteUrl,
   buildMcpCredentialBlob,
   MCP_DYNAMIC_REGISTRATION_UNSUPPORTED,
+  mcpOAuthRequirementMessage,
   mcpServerHealthDto,
   mcpStdioRefusal,
   recordMcpServerHealth,
@@ -38,6 +39,7 @@ import {
   mcpAppLogo,
   mcpEndpointRequiresOAuthClient,
   mcpPresetLogo,
+  sharedGoogleClientSource,
 } from "@rakazo/core";
 import type { McpServer as McpServerRow } from "@rakazo/db";
 import {
@@ -70,7 +72,7 @@ import type { McpSecretMaterial } from "./mcp-material.js";
 import { legacyMcpArgs } from "./mcp-material.js";
 
 /** Who is looking: their Space, the organization they manage there, and this deployment's OAuth callback URL. */
-export type McpViewer = {
+type McpViewer = {
   spaceId: string;
   managedOrganizationId: string | null;
   oauthRedirectUri: string;
@@ -239,17 +241,21 @@ export function filterValidMcpServerDtos(dtos: McpServer[]): McpServer[] {
   // A failed registration probe can predate the parent's client. Let the account
   // start sign-in instead of blocking it behind a second client setup form.
   const byId = new Map(valid.map((server) => [server.id, server]));
+  const personal = valid.filter((row) => row.enabled && !row.organization && !row.accountOfId);
   for (const account of valid) {
     if (
-      !account.accountOfId ||
       account.health.code !== MCP_OAUTH_CLIENT_REQUIRED ||
       account.oauthClientId ||
       account.organization ||
       account.headerKeys.length
     )
       continue;
-    const parent = byId.get(account.accountOfId);
-    if (parent && !parent.organization && canReuseMcpOAuthClient(parent, account.endpoint)) {
+    const parent = account.accountOfId ? byId.get(account.accountOfId) : undefined;
+    if (
+      account.accountOfId
+        ? parent && !parent.organization && canReuseMcpOAuthClient(parent, account.endpoint)
+        : sharedGoogleClientSource(account.endpoint, personal)
+    ) {
       account.health = {
         status: "unknown",
         message: null,
@@ -448,7 +454,7 @@ export function createMcpServers(deps: RouterDeps, mcpOAuth: McpOAuthBroker) {
         if (inspected.oauthClientRequired) {
           const required: McpServerHealthUpdate = {
             status: "error",
-            message: MCP_DYNAMIC_REGISTRATION_UNSUPPORTED,
+            message: mcpOAuthRequirementMessage(inspected.unsupportedAuthMethods),
           };
           if (options?.recordHealth !== false) {
             await recordMcpServerHealth(deps.prisma, server.id, required, server.revision);
